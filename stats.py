@@ -104,9 +104,8 @@ def mcap_span(path):
                     # skip chunk_start_offset and chunk_length, then the
                     # uint32-byte-length-prefixed map of channel_id -> message index offset
                     (map_bytes,) = struct.unpack("<I", payload[32:36])
-                    index_offsets = []
-                    for i in range(36, min(36 + map_bytes, len(payload) - 9), 10):
-                        index_offsets.append(struct.unpack("<HQ", payload[i:i + 10])[1])
+                    index_offsets = [struct.unpack("<HQ", payload[i:i + 10])[1]
+                                     for i in range(36, min(36 + map_bytes, len(payload) - 9), 10)]
                     chunks.append((start, end, index_offsets))
                 else:
                     f.seek(length, os.SEEK_CUR)
@@ -158,7 +157,17 @@ def realsense_duration(session_dir):
         return None
     try:
         with open(log_path) as f:
-            ns_values = [int(row["monotonic_ns"]) for row in csv.DictReader(f) if row.get("monotonic_ns")]
+            text = f.read()
+            # Reading this file is most of a scan. Splitting on commas takes under half
+            # the time of the csv module and yields the same fields unless one is quoted.
+            if '"' in text:
+                f.seek(0)
+                rows = csv.reader(f)
+            else:
+                rows = (line.split(",") for line in text.split("\n"))
+            # The last column of that name, which is the one a dict of the row would keep.
+            col = max((i for i, name in enumerate(next(rows, [])) if name == "monotonic_ns"), default=None)
+            ns_values = [int(row[col]) for row in rows if col is not None and len(row) > col and row[col]]
         if len(ns_values) >= 2:
             return (max(ns_values) - min(ns_values)) / 1e9
     except (KeyError, ValueError, OSError):
@@ -172,13 +181,9 @@ def session_duration(session_dir):
             return duration
     return head_duration(session_dir)
 
-def head_count(session_dir):
-    """Return the number of head images in a session directory."""
-    return len(glob.glob(os.path.join(session_dir, "images", "head", "*")))
-
 def head_duration(session_dir):
     """Return session duration in seconds from head image count / FPS."""
-    count = head_count(session_dir)
+    count = len(glob.glob(os.path.join(session_dir, "images", "head", "*")))
     return count / FPS if count > 0 else None
 
 def session_score(session_dir):
@@ -202,10 +207,6 @@ def largest_inference_dir(parent):
             if largest is None or num > largest[0]:
                 largest = (num, d)
     return largest[1] if largest is not None else None
-
-def all_inference_dirs(parent):
-    """Return every inference* dir under parent, sorted."""
-    return sorted(glob.glob(os.path.join(parent, "inference*")))
 
 def all_teleop_dirs(parent):
     """Return every teleop* dir under parent, sorted."""
@@ -232,7 +233,11 @@ def fmt_minutes(seconds):
     return f"{seconds / 60:.2f}m"
 
 def classify_session(parent):
-    """Return [(session_meta.json path, duration)] for one top-level session dir.
+    """Return [(session_meta.json path, duration function)] for one top-level session dir.
+
+    The function takes the dir that session_meta.json sits in. Reading a duration is
+    the slow part of a scan, so it is left to the caller to do once a session is known
+    to be wanted.
 
     Auto-detects which of four shapes `parent` is, from its own contents:
       - normal: a session_meta.json directly under it.
@@ -247,23 +252,23 @@ def classify_session(parent):
     """
     direct_meta = os.path.join(parent, "session_meta.json")
     if os.path.exists(direct_meta):
-        return [(direct_meta, session_duration(parent))]
+        return [(direct_meta, session_duration)]
 
-    inference_dirs = all_inference_dirs(parent)
+    inference_dirs = sorted(glob.glob(os.path.join(parent, "inference*")))
     teleop_dirs = all_teleop_dirs(parent)
 
     if not inference_dirs:
         if len(teleop_dirs) != 1:
             return []
         meta = os.path.join(teleop_dirs[0], "session_meta.json")
-        return [(meta, session_duration(teleop_dirs[0]))] if os.path.exists(meta) else []
+        return [(meta, session_duration)] if os.path.exists(meta) else []
 
     if teleop_dirs:
         inf_dir = largest_inference_dir(parent)
         meta = os.path.join(inf_dir, "session_meta.json")
-        return [(meta, inference_duration(inf_dir))] if os.path.exists(meta) else []
+        return [(meta, inference_duration)] if os.path.exists(meta) else []
 
-    return [(os.path.join(d, "session_meta.json"), session_duration(d))
+    return [(os.path.join(d, "session_meta.json"), session_duration)
             for d in inference_dirs if os.path.exists(os.path.join(d, "session_meta.json"))]
 
 
@@ -302,7 +307,7 @@ def scan_meta_fields(dirs, target_date):
     count marks a field only some sessions have."""
     counts = {}
     total = 0
-    for *_, data in iter_sessions(dirs, target_date):
+    for *_, data in iter_sessions(dirs, target_date, durations=False):
         total += 1
         for field in data:
             if meta_value(data, field) is not None:
@@ -310,15 +315,17 @@ def scan_meta_fields(dirs, target_date):
     return list(counts.items()), total
 
 
-def iter_sessions(dirs, target_date):
+def iter_sessions(dirs, target_date, durations=True):
     """Yield (operator, task_type_or_None, event_label_or_None, duration, score_or_None, mtime,
     meta) for every matching session. score is None unless the session has a session_score.json;
     mtime is session_meta.json's, the same stamp the date filter goes by; meta is the parsed
-    session_meta.json."""
+    session_meta.json. durations=False leaves duration as None, for a caller that only
+    reads the metadata."""
     for d in dirs:
         for parent in sorted(glob.glob(os.path.join(d, "*"))):
-            for path, duration in classify_session(parent):
-                if os.path.basename(os.path.dirname(path)).endswith("_mpeg"):
+            for path, duration_of in classify_session(parent):
+                session_dir = os.path.dirname(path)
+                if os.path.basename(session_dir).endswith("_mpeg"):
                     continue
                 try:
                     mtime = os.path.getmtime(path)
@@ -337,7 +344,8 @@ def iter_sessions(dirs, target_date):
                     continue
 
                 yield (data.get("operator_name", "UNKNOWN"), data.get("task_type") or None,
-                       event_label(data), duration, session_score(os.path.dirname(path)), mtime, data)
+                       event_label(data), duration_of(session_dir) if durations else None,
+                       session_score(session_dir), mtime, data)
 
 
 def gather_stats(dirs, target_date, level=0, fields=None):
@@ -425,10 +433,7 @@ def format_report(stats, filter_desc=None, level=0, fields=None, score=None, las
     key_ws = [max(len(k), *(len(l[i]) for l in labels)) for i, k in enumerate(keys)]
     key_ws[0] = max(key_ws[0], len("TOTAL"))
 
-    avg_w = max(len("Avg"), 10)
-    data_w = max(len("Total"), 10)
-    score_w = max(len("Score"), 6)
-    last_w = max(len("Last"), 10)
+    avg_w, data_w, score_w, last_w = 10, 10, 6, 10
 
     def row(key, total, avg, data, score, last=""):
         cols = "  ".join(f"{k:<{w}}" for k, w in zip(key, key_ws))
@@ -439,28 +444,21 @@ def format_report(stats, filter_desc=None, level=0, fields=None, score=None, las
             cols += f"  {last:>{last_w}}"
         return cols
 
+    def duration_cols(durations):
+        if not durations:
+            return "-", "-"
+        return fmt_seconds(sum(durations) / len(durations)), fmt_minutes(sum(durations))
+
     header = row(keys, "#", "Avg", "Total", "Score", "Last")
     lines.append(header)
     lines.append("-" * len(header))
 
     for key in sorted(stats):
         s = stats[key]
-        durations = s["durations"]
-        if durations:
-            avg_str = fmt_seconds(sum(durations) / len(durations))
-            data_str = fmt_minutes(sum(durations))
-        else:
-            avg_str = data_str = "-"
+        lines.append(row(s["label"], s["total"], *duration_cols(s["durations"]),
+                         fmt_score(s["scores"]), fmt_last(s["last_duration"])))
 
-        lines.append(row(s["label"], s["total"], avg_str, data_str, fmt_score(s["scores"]),
-                         fmt_last(s["last_duration"])))
-
-    all_durations = [d for s in stats.values() for d in s["durations"]]
-    if all_durations:
-        total_avg_str = fmt_seconds(sum(all_durations) / len(all_durations))
-        total_data_str = fmt_minutes(sum(all_durations))
-    else:
-        total_avg_str = total_data_str = "-"
+    total_avg_str, total_data_str = duration_cols([d for s in stats.values() for d in s["durations"]])
     all_scores = [x for s in stats.values() for x in s["scores"]]
 
     lines.append("-" * len(header))
@@ -470,18 +468,11 @@ def format_report(stats, filter_desc=None, level=0, fields=None, score=None, las
     return lines
 
 
-def print_report(stats, filter_desc=None, level=0):
-    for line in format_report(stats, filter_desc, level):
-        print(line)
-
-
 # ---- Shift Report interchange code ----
 #
 # The Shift Report tracker (rf-admin) takes a station's numbers as one pasteable
 # line instead of hand-typed cells. `--code` prints that line; the tracker's
 # "Paste stats code" box decodes it and fills the station in.
-
-CODE_PREFIX = "RF1:"
 
 # The station type a code lands on in the tracker. Only GELLO runs are emitted for
 # now; the field stays in the payload because the tracker routes on it.
@@ -564,12 +555,6 @@ def build_code_payload(stats, target_date, host):
     }
 
 
-def encode_code(payload):
-    """Encode a payload as one copy-pasteable line: RF1: + unpadded base64url."""
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    return CODE_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
 # A code goes on screen as a QR for phones to scan, and RF1's JSON is far too long to
 # make a scannable one -- a busy day runs past 1000 characters. RF2 carries the same
 # payload packed as binary, about five times shorter, because a JSON code is mostly
@@ -616,7 +601,7 @@ def pack_text(s):
 def encode_code_rf2(payload):
     """Encode a payload as RF2: + unpadded base64url over a packed binary body.
 
-    Takes exactly what encode_code takes. Nothing is dropped or rounded away:
+    Takes the payload build_code_payload returns. Nothing is dropped or rounded away:
     avgSec and totalMin are both carried, in hundredths, so the tracker shows the
     same numbers the table does.
     """
@@ -808,11 +793,8 @@ def qr_payload_codewords(raw, version):
     codewords = [int("".join(str(b) for b in bits[i:i + 8]), 2)
                  for i in range(0, len(bits), 8)]
     # The spec's fixed filler, alternating until the version is full.
-    pad, i = (0xEC, 0x11), 0
-    while len(codewords) < total:
-        codewords.append(pad[i % 2])
-        i += 1
-    return codewords
+    pad = (0xEC, 0x11)
+    return codewords + [pad[i % 2] for i in range(total - len(codewords))]
 
 
 def qr_final_codewords(raw, version):
@@ -1069,17 +1051,6 @@ def qr_cells(text):
     return [[(rows[i][c], rows[i + 1][c]) for c in range(width)] for i in range(0, len(rows), 2)]
 
 
-def qr_lines(text):
-    """Render text as QR code lines, dark modules drawn in the foreground colour.
-
-    The caller supplies the colours. They must be dark-on-light whatever the
-    terminal's own theme is: an inverted QR code is one many phones will not read.
-    Only for a terminal without colour: block glyphs leave the line spacing blank, so
-    with any spacing the code comes out striped. qr_cells drawn in colour does not.
-    """
-    return ["".join(QR_HALF_BLOCKS[cell] for cell in row) for row in qr_cells(text)]
-
-
 # A QR code must be dark-on-light to scan, whatever the terminal's own theme is:
 # on a dark background the code comes out inverted and most phones refuse to read it.
 # Every cell is an upper half block: the top module in the foreground colour, the
@@ -1211,7 +1182,7 @@ def main():
     # A code stands for one day's station report, so it defaults to today rather
     # than to the all-time scan a bare run does.
     days_ago = 0 if code and args.days_ago is None else args.days_ago
-    target_date = date.today() - timedelta(days=days_ago) if days_ago is not None else None
+    target_date = date_for(days_ago)
 
     # A code carries one row per operator, so it always gathers at level 0 --
     # -v/-vv only shape the printed table.
@@ -1239,7 +1210,8 @@ def main():
         return
 
     filter_desc = f"{target_date} ({days_ago} day(s) ago)" if target_date is not None else None
-    print_report(stats, filter_desc, level)
+    for line in format_report(stats, filter_desc, level):
+        print(line)
 
 
 # ---- interactive TUI (stdlib curses, no install required) ----
@@ -1516,34 +1488,35 @@ def date_for(days_ago):
 
 def tui_pick_when(stdscr, initial=0):
     """Ask When? and return days_ago (None = all time), or CANCELLED."""
-    day_index = {0: 0, 1: 1, None: 2}.get(initial, 3)
+    presets = [0, 1, None]
+    day_index = presets.index(initial) if initial in presets else len(presets)
     choice = curses_menu(
         stdscr, "robo-stats", subtitle="When?",
-        options=["Today", "Yesterday", "All time", "Enter a specific number of days ago..."],
+        options=[WHEN_LABELS[d] for d in presets] + ["Enter a specific number of days ago..."],
         default_index=day_index)
     if choice is None:
         return CANCELLED
-    if choice == 3:
-        default_days = initial if day_index == 3 else 0
+    if choice == len(presets):
+        default_days = initial if day_index == len(presets) else 0
         return curses_prompt_int(stdscr, "How many days ago? (0 = today)", default=default_days)
-    return [0, 1, None][choice]
+    return presets[choice]
 
 
 def tui_pick_scope(stdscr, initial=None):
     """Ask Location? and return the scope (None = everything), or CANCELLED."""
-    scope_index = {None: 0, "captures": 1, "upload": 2, "local": 3}.get(initial, 4)
+    presets = [None, "captures", "upload", "local"]
+    scope_index = presets.index(initial) if initial in presets else len(presets)
     choice = curses_menu(
         stdscr, "robo-stats", subtitle="Location?",
-        options=[SCOPE_LABELS[None], SCOPE_LABELS["captures"], SCOPE_LABELS["upload"],
-                 SCOPE_LABELS["local"], "Choose a specific folder..."],
+        options=[SCOPE_LABELS[p] for p in presets] + ["Choose a specific folder..."],
         default_index=scope_index)
     if choice is None:
         return CANCELLED
-    if choice == 4:
-        browse_start = initial if scope_index == 4 else default_browse_start()
+    if choice == len(presets):
+        browse_start = initial if scope_index == len(presets) else default_browse_start()
         scope = curses_browse_dir(stdscr, browse_start)
         return CANCELLED if scope is None else scope
-    return [None, "captures", "upload", "local"][choice]
+    return presets[choice]
 
 
 def tui_wizard(stdscr, initial_scope=None, initial_days_ago=0):
@@ -1604,13 +1577,15 @@ def tui_settings(stdscr, settings):
     effect, and are saved, on leaving the page (the back row, q or Esc)."""
     idx = 0
     old_name = settings["name"]
-    while True:
-        def value(label, text):
-            return [(f"{label:<15}", curses.A_NORMAL), (text, color(ACCENT_PAIR))]
 
-        def box(on, label):
-            return [("[x]" if on else "[ ]", color(GOOD_PAIR, curses.A_BOLD) if on else curses.A_DIM),
-                    (" " + label, curses.A_NORMAL)]
+    def value(label, text):
+        return [(f"{label:<15}", curses.A_NORMAL), (text, color(ACCENT_PAIR))]
+
+    def box(on, label):
+        return [("[x]" if on else "[ ]", color(GOOD_PAIR, curses.A_BOLD) if on else curses.A_DIM),
+                (" " + label, curses.A_NORMAL)]
+
+    while True:
         rows = [
             ("back", [("[ back to report ]", color(ACCENT_PAIR, curses.A_BOLD))]),
             ("when", value("When:", when_label(settings["days_ago"]))),
