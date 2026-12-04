@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-import argparse
 import base64
+import contextlib
 import csv
 import curses
 import glob
+import io
 import json
 import locale
 import os
@@ -150,11 +151,23 @@ def mcap_duration(session_dir):
         return None
     return (max(e for _, e in spans) - min(s for s, _ in spans)) / 1e9
 
+_realsense_cache = {}  # log path -> ((mtime_ns, size), duration)
+
+
 def realsense_duration(session_dir):
     """Return session duration in seconds from realsense_log.csv timestamps, or None."""
     log_path = os.path.join(session_dir, "realsense_log.csv")
-    if not os.path.exists(log_path):
+    try:
+        st = os.stat(log_path)
+    except (OSError, ValueError):
         return None
+    # A board left open re-scans every few seconds, and a finished session's log never
+    # changes, so a reading holds until the file's size or mtime does.
+    stamp = (st.st_mtime_ns, st.st_size)
+    cached = _realsense_cache.get(log_path)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    duration = None
     try:
         with open(log_path) as f:
             text = f.read()
@@ -169,10 +182,18 @@ def realsense_duration(session_dir):
             col = max((i for i, name in enumerate(next(rows, [])) if name == "monotonic_ns"), default=None)
             ns_values = [int(row[col]) for row in rows if col is not None and len(row) > col and row[col]]
         if len(ns_values) >= 2:
-            return (max(ns_values) - min(ns_values)) / 1e9
-    except (KeyError, ValueError, OSError):
+            duration = (max(ns_values) - min(ns_values)) / 1e9
+    except OSError:
+        return None  # possibly passing, so not remembered
+    except (KeyError, ValueError):
         pass
-    return None
+    # shortcut: nothing is ever evicted, the lot is dropped past 50k logs; upgrade to an
+    # LRU if a board ever runs long enough over enough sessions to notice the re-read.
+    if len(_realsense_cache) > 50000:
+        _realsense_cache.clear()
+    _realsense_cache[log_path] = (stamp, duration)
+    return duration
+
 
 def session_duration(session_dir):
     """Return session duration in seconds, preferring MCAP, then realsense_log.csv, then head image count."""
@@ -231,6 +252,18 @@ def fmt_seconds(seconds):
 
 def fmt_minutes(seconds):
     return f"{seconds / 60:.2f}m"
+
+def fmt_clock(seconds):
+    """A duration as m:ss, or h:mm:ss past an hour -- to read at a glance off a board."""
+    minutes, secs = divmod(round(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
+
+def fmt_span(seconds):
+    """A total as 12m 05s, or 2h 05m past an hour."""
+    minutes, secs = divmod(round(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02}m" if hours else f"{minutes}m {secs:02}s"
 
 def classify_session(parent):
     """Return [(session_meta.json path, duration function)] for one top-level session dir.
@@ -333,8 +366,9 @@ def iter_sessions(dirs, target_date, durations=True):
                     print(f"Skipping {path}: {e}")
                     continue
                 if target_date is not None:
-                    session_date = date.fromtimestamp(mtime)
-                    if session_date != target_date:
+                    # One day, or a (first, last) pair of days to span.
+                    first, last = target_date if isinstance(target_date, tuple) else (target_date,) * 2
+                    if not first <= date.fromtimestamp(mtime) <= last:
                         continue
                 try:
                     with open(path) as f:
@@ -399,11 +433,17 @@ def fmt_score(scores):
     return f"{sum(scores) / len(scores):.2f}" if scores else "-"
 
 
-def fmt_last(duration):
-    return fmt_seconds(duration) if duration is not None else "-"
+# Row orders a report can take, as sort keys over (grouping key, row) pairs. The
+# grouping key breaks ties, so an order never depends on the order sessions were read in.
+SORTS = {
+    "name": lambda item: item[0],
+    "sessions": lambda item: (-item[1]["total"], item[0]),
+    "time": lambda item: (-sum(item[1]["durations"]), item[0]),
+}
 
 
-def format_report(stats, filter_desc=None, level=0, fields=None, score=None, last=None):
+def format_report(stats, filter_desc=None, level=0, fields=None, score=None, last=None,
+                  sort="name", human=False):
     """Render a stats report as a list of lines, for printing or for curses.
 
     level mirrors gather_stats: 0 shows operators only, 1 adds a Task column, 2 adds
@@ -411,7 +451,9 @@ def format_report(stats, filter_desc=None, level=0, fields=None, score=None, las
     the duration of the newest session in each row. fields, as in gather_stats,
     replaces those key columns with one per field and always shows Score and
     Last. score/last, when given, force those two columns on or off. Rows sort by
-    their grouping key (already lowercased), so ordering ignores case too.
+    their grouping key (already lowercased), so ordering ignores case too; sort names
+    another of SORTS to order them by instead. human writes durations as 0:33 and
+    12m 05s rather than 33.30s and 12.08m.
     """
     lines = [f"Report generated: {datetime.now():%Y-%m-%d %H:%M:%S}"]
     if filter_desc:
@@ -434,6 +476,7 @@ def format_report(stats, filter_desc=None, level=0, fields=None, score=None, las
     key_ws[0] = max(key_ws[0], len("TOTAL"))
 
     avg_w, data_w, score_w, last_w = 10, 10, 6, 10
+    fmt_each, fmt_sum = (fmt_clock, fmt_span) if human else (fmt_seconds, fmt_minutes)
 
     def row(key, total, avg, data, score, last=""):
         cols = "  ".join(f"{k:<{w}}" for k, w in zip(key, key_ws))
@@ -447,16 +490,18 @@ def format_report(stats, filter_desc=None, level=0, fields=None, score=None, las
     def duration_cols(durations):
         if not durations:
             return "-", "-"
-        return fmt_seconds(sum(durations) / len(durations)), fmt_minutes(sum(durations))
+        return fmt_each(sum(durations) / len(durations)), fmt_sum(sum(durations))
+
+    def last_col(duration):
+        return fmt_each(duration) if duration is not None else "-"
 
     header = row(keys, "#", "Avg", "Total", "Score", "Last")
     lines.append(header)
     lines.append("-" * len(header))
 
-    for key in sorted(stats):
-        s = stats[key]
+    for _, s in sorted(stats.items(), key=SORTS[sort]):
         lines.append(row(s["label"], s["total"], *duration_cols(s["durations"]),
-                         fmt_score(s["scores"]), fmt_last(s["last_duration"])))
+                         fmt_score(s["scores"]), last_col(s["last_duration"])))
 
     total_avg_str, total_data_str = duration_cols([d for s in stats.values() for d in s["durations"]])
     all_scores = [x for s in stats.values() for x in s["scores"]]
@@ -464,14 +509,14 @@ def format_report(stats, filter_desc=None, level=0, fields=None, score=None, las
     lines.append("-" * len(header))
     lines.append(row(["TOTAL"] + [""] * (len(keys) - 1), sum(s["total"] for s in stats.values()),
                      total_avg_str, total_data_str, fmt_score(all_scores),
-                     fmt_last(max(stats.values(), key=lambda s: s["last"])["last_duration"])))
+                     last_col(max(stats.values(), key=lambda s: s["last"])["last_duration"])))
     return lines
 
 
 # ---- Shift Report interchange code ----
 #
 # The Shift Report tracker (rf-admin) takes a station's numbers as one pasteable
-# line instead of hand-typed cells. `--code` prints that line; the tracker's
+# line instead of hand-typed cells. The code screen (c) shows that line; the tracker's
 # "Paste stats code" box decodes it and fills the station in.
 
 # The station type a code lands on in the tracker. Only GELLO runs are emitted for
@@ -509,14 +554,14 @@ def save_station_name(name):
     return STATION_FILE
 
 
-def station_name(override=None):
+def station_name():
     """Resolve the station name, most explicit source first.
 
-    --name beats RF_STATION, which beats the saved file, which beats the hostname.
+    RF_STATION beats the saved file, which beats the hostname.
     The hostname is only ever a last resort: it is stable but rarely the label the
     Shift Report knows the station by.
     """
-    for candidate in (override, os.environ.get("RF_STATION"), read_station_name()):
+    for candidate in (os.environ.get("RF_STATION"), read_station_name()):
         if candidate and candidate.strip():
             return candidate.strip()
     return socket.gethostname()
@@ -1051,18 +1096,7 @@ def qr_cells(text):
     return [[(rows[i][c], rows[i + 1][c]) for c in range(width)] for i in range(0, len(rows), 2)]
 
 
-# A QR code must be dark-on-light to scan, whatever the terminal's own theme is:
-# on a dark background the code comes out inverted and most phones refuse to read it.
-# Every cell is an upper half block: the top module in the foreground colour, the
-# bottom one in the background colour. Background fills the whole cell, line spacing
-# included, so a terminal with extra spacing shows no white stripes between rows.
-QR_ANSI_FG = {0: "97", 1: "30"}   # bright white, black
-QR_ANSI_BG = {0: "107", 1: "40"}
-QR_ANSI_RESET = "\x1b[0m"
-
-
-# Where a scanned QR code addresses its draft. --email overrides it for one run, and
-# --email "" leaves the draft unaddressed.
+# Where a scanned QR code addresses its draft.
 CODE_EMAIL = "jonathan.g@roboforce.ai"
 
 
@@ -1089,13 +1123,6 @@ def mailto_uri(code, address=CODE_EMAIL, subject=""):
     return f"mailto:{urllib.parse.quote(address, safe='@')}?{fields}"
 
 
-def print_qr(text, stream=sys.stdout):
-    """Draw text as a QR code, forcing its own colours rather than the terminal's."""
-    for row in qr_cells(text):
-        line = "".join(f"\x1b[{QR_ANSI_FG[top]};{QR_ANSI_BG[bottom]}m\u2580" for top, bottom in row)
-        print(line + QR_ANSI_RESET, file=stream)
-
-
 def capture_dirs(root):
     """Every captures* dir under root -- captures, captures2, captures_old, ..."""
     return sorted(d for d in glob.glob(os.path.join(root, "captures*")) if os.path.isdir(d))
@@ -1110,7 +1137,7 @@ def all_dirs(root):
 
 
 def dirs_for(scope):
-    """Resolve a -d/--dir value to a list of root dirs to scan.
+    """Resolve a Location setting to a list of root dirs to scan.
 
     None (the default) scans everything under CORE_APPS; "captures" or "upload"
     select one part of it; "local" scans everything under the dev-machine copy at
@@ -1137,81 +1164,6 @@ def location_desc(dirs):
     if len(found) > 1 and len(parents) == 1:
         return f"{parents.pop()} ({', '.join(os.path.basename(d) for d in found)})"
     return ", ".join(found)
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        epilog="Run with no flags in a terminal to get an interactive menu instead.")
-    parser.add_argument("-d", "--dir", metavar="SCOPE", default=None,
-                         help="Which data to scan: 'captures' (every captures* folder), "
-                              "'upload' (upload + successfully_uploaded), 'local' (all of the above under "
-                              f"{LOCAL_CORE_APPS}), or a custom folder path (a parent of captures*/upload/"
-                              "successfully_uploaded reads those). "
-                              "Default: captures* + upload + successfully_uploaded.")
-    parser.add_argument("-t", "--days-ago", type=int, metavar="N", help="Filter sessions by date: 0=today, 1=yesterday, etc.")
-    parser.add_argument("-v", "--verbose", action="count", default=0,
-                         help="Break sessions down further than operator, and show each row's average "
-                              "session score. -v splits by task type; -vv also splits by event object "
-                              "(task/part); -vvv adds each row's last session duration. Sessions missing a task "
-                              "type or event object show '-' for it.")
-    parser.add_argument("--code", "--hash", dest="code", action="store_true",
-                         help="Print one pasteable line for the rf-admin Shift Report instead of the "
-                              "table, so a station's numbers never have to be retyped. Covers today "
-                              "unless -t says otherwise.")
-    parser.add_argument("--qr", action="store_true",
-                         help="Draw the code as a QR code as well, to scan off the station "
-                              "screen with a phone instead of copying it off the PC. Implies "
-                              "--code.")
-    parser.add_argument("--email", metavar="ADDRESS", default=None,
-                         help="Who the QR code's draft is addressed to. Defaults to "
-                              f"{CODE_EMAIL}; pass an empty address to leave the draft for a "
-                              "recipient to be chosen on the phone.")
-    parser.add_argument("--name", metavar="NAME", default=None,
-                         help="Station name carried in --code, and remembered in "
-                              f"{STATION_FILE} for later runs -- set it once per station, to the "
-                              "label the Shift Report uses, and the code routes itself. Without it: "
-                              f"$RF_STATION, then the saved name, then the hostname "
-                              f"({socket.gethostname()!r}).")
-    args = parser.parse_args()
-    level = min(args.verbose, 3)
-    # A QR code is just another way of handing over the same code, so it brings the
-    # rest of code mode with it -- today by default, one row per operator.
-    code = args.code or args.qr
-
-    dirs = dirs_for(args.dir)
-    # A code stands for one day's station report, so it defaults to today rather
-    # than to the all-time scan a bare run does.
-    days_ago = 0 if code and args.days_ago is None else args.days_ago
-    target_date = date_for(days_ago)
-
-    # A code carries one row per operator, so it always gathers at level 0 --
-    # -v/-vv only shape the printed table.
-    stats = gather_stats(dirs, target_date, 0 if code else level)
-
-    if code:
-        # Naming a station is how you set one up, so the name sticks rather than
-        # having to be repeated on every run.
-        if args.name and args.name.strip() != (read_station_name() or ""):
-            if save_station_name(args.name):
-                print(f"Saved station name {args.name.strip()!r} to {STATION_FILE}", file=sys.stderr)
-
-        payload = build_code_payload(stats, target_date, station_name(args.name))
-        text = encode_code_rf2(payload)
-        # Summary to stderr, code alone to stdout, so `stats.py --code | pbcopy` stays clean.
-        print(code_summary(payload), file=sys.stderr)
-        if args.qr:
-            try:
-                address = CODE_EMAIL if args.email is None else args.email
-                print_qr(mailto_uri(text, address, code_subject(payload)))
-            except ValueError as e:
-                print(f"Too many operators to fit a QR code ({e}) -- copy the line instead.",
-                      file=sys.stderr)
-        print(text)
-        return
-
-    filter_desc = f"{target_date} ({days_ago} day(s) ago)" if target_date is not None else None
-    for line in format_report(stats, filter_desc, level):
-        print(line)
 
 
 # ---- interactive TUI (stdlib curses, no install required) ----
@@ -1469,36 +1421,72 @@ def default_browse_start():
 # everything).
 CANCELLED = object()
 
-WHEN_LABELS = {0: "Today", 1: "Yesterday", None: "All time"}
+# The When? presets, as (days_ago, days): the day a filter ends on -- None for all time --
+# and how many days it reaches back from there.
+WHEN_LABELS = {(0, 1): "Today", (1, 1): "Yesterday", (0, 7): "Last 7 days", (None, 1): "All time"}
 SCOPE_LABELS = {None: "Everything (captures + uploads)", "captures": "Captures only",
                 "upload": "Uploads only", "local": f"Everything from local ({LOCAL_CORE_APPS})"}
 
 
-def when_label(days_ago):
-    return WHEN_LABELS.get(days_ago, f"{days_ago} days ago")
+def when_label(days_ago, days=1):
+    if days_ago is None:
+        days = 1
+    return WHEN_LABELS.get((days_ago, days), f"{days_ago} days ago" if days == 1 else
+                           f"{days} days ending {days_ago} days ago")
 
 
 def scope_label(scope):
     return SCOPE_LABELS.get(scope, scope)
 
 
-def date_for(days_ago):
-    return date.today() - timedelta(days=days_ago) if days_ago is not None else None
+def date_for(days_ago, days=1):
+    """The day a filter names, its (first, last) days when it spans several, or None
+    for all time."""
+    if days_ago is None:
+        return None
+    last = date.today() - timedelta(days=days_ago)
+    return last if days <= 1 else (last - timedelta(days=days - 1), last)
 
 
-def tui_pick_when(stdscr, initial=0):
-    """Ask When? and return days_ago (None = all time), or CANCELLED."""
-    presets = [0, 1, None]
-    day_index = presets.index(initial) if initial in presets else len(presets)
+def describe_filter(days_ago, days=1):
+    """A report's "Filtered to:" text for a date filter, or None for all time."""
+    target = date_for(days_ago, days)
+    if target is None:
+        return None
+    if isinstance(target, tuple):
+        return f"{target[0]} to {target[1]} ({days} days)"
+    return f"{target} ({days_ago} day(s) ago)"
+
+
+def next_sort(sort):
+    names = list(SORTS)
+    return names[(names.index(sort) + 1) % len(names)]
+
+
+def scan_quietly(scan, *args):
+    """Run a scan with its "Skipping ..." lines kept off the screen, where a stray print
+    smears over whatever curses has drawn. Returns (result, sessions skipped)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        result = scan(*args)
+    return result, len(out.getvalue().splitlines())
+
+
+def tui_pick_when(stdscr, initial=(0, 1)):
+    """Ask When? and return (days_ago, days) as WHEN_LABELS spells them, or CANCELLED."""
+    presets = list(WHEN_LABELS)
+    if initial[0] is None:
+        initial = (None, 1)
+    index = presets.index(initial) if initial in presets else len(presets)
     choice = curses_menu(
         stdscr, "robo-stats", subtitle="When?",
-        options=[WHEN_LABELS[d] for d in presets] + ["Enter a specific number of days ago..."],
-        default_index=day_index)
+        options=list(WHEN_LABELS.values()) + ["Enter a specific number of days ago..."],
+        default_index=index)
     if choice is None:
         return CANCELLED
     if choice == len(presets):
-        default_days = initial if day_index == len(presets) else 0
-        return curses_prompt_int(stdscr, "How many days ago? (0 = today)", default=default_days)
+        default_days = initial[0] if index == len(presets) else 0
+        return curses_prompt_int(stdscr, "How many days ago? (0 = today)", default=default_days), 1
     return presets[choice]
 
 
@@ -1519,21 +1507,8 @@ def tui_pick_scope(stdscr, initial=None):
     return presets[choice]
 
 
-def tui_wizard(stdscr, initial_scope=None, initial_days_ago=0):
-    """Ask When?/Location? and return (scope, days_ago), or None if cancelled.
-    Each question opens on the answer given last time."""
-    curses.curs_set(0)
-    days_ago = tui_pick_when(stdscr, initial_days_ago)
-    if days_ago is CANCELLED:
-        return None
-    scope = tui_pick_scope(stdscr, initial_scope)
-    if scope is CANCELLED:
-        return None
-    return scope, days_ago
-
-
 # The TUI's settings, kept between runs so a station board comes back the way it was
-# left. The station name lives in STATION_FILE instead, shared with --code/--name.
+# left. The station name lives in STATION_FILE instead.
 SETTINGS_FILE = os.path.expanduser("~/.rf-stats.json")
 
 SETTINGS_VALID = {
@@ -1542,6 +1517,8 @@ SETTINGS_VALID = {
     "fields": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
     "score": lambda v: isinstance(v, bool),
     "last": lambda v: isinstance(v, bool),
+    "days": lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1,
+    "sort": lambda v: isinstance(v, str) and v in SORTS,
 }
 
 
@@ -1549,7 +1526,7 @@ def load_settings():
     """Saved TUI settings over the defaults; a missing, garbled or stale value just
     falls back to its default."""
     settings = {"days_ago": 0, "scope": None, "fields": ["operator_name"],
-                "score": True, "last": True}
+                "score": True, "last": True, "days": 1, "sort": "name"}
     try:
         with open(SETTINGS_FILE) as f:
             saved = json.load(f)
@@ -1572,6 +1549,9 @@ def save_settings(settings):
         pass
 
 
+NAME_PROMPT = "Station name (as labelled in the Shift Report)"
+
+
 def tui_settings(stdscr, settings):
     """Every report setting on one page; Enter on a row changes it. Changes take
     effect, and are saved, on leaving the page (the back row, q or Esc)."""
@@ -1586,11 +1566,13 @@ def tui_settings(stdscr, settings):
                 (" " + label, curses.A_NORMAL)]
 
     while True:
+        when = settings["days_ago"], settings["days"]
         rows = [
             ("back", [("[ back to report ]", color(ACCENT_PAIR, curses.A_BOLD))]),
-            ("when", value("When:", when_label(settings["days_ago"]))),
+            ("when", value("When:", when_label(*when))),
             ("scope", value("Location:", scope_label(settings["scope"]))),
             ("fields", value("Group by:", " > ".join(settings["fields"]) or "operator")),
+            ("sort", value("Sort by:", settings["sort"])),
             ("score", box(settings["score"], "Score")),
             ("last", box(settings["last"], "Last")),
             ("name", value("Station name:", settings["name"])),
@@ -1603,9 +1585,9 @@ def tui_settings(stdscr, settings):
         idx = choice
         key = rows[choice][0]
         if key == "when":
-            days_ago = tui_pick_when(stdscr, settings["days_ago"])
-            if days_ago is not CANCELLED:
-                settings["days_ago"] = days_ago
+            picked = tui_pick_when(stdscr, when)
+            if picked is not CANCELLED:
+                settings["days_ago"], settings["days"] = picked
         elif key == "scope":
             scope = tui_pick_scope(stdscr, settings["scope"])
             if scope is not CANCELLED:
@@ -1614,17 +1596,18 @@ def tui_settings(stdscr, settings):
             stdscr.erase()
             _addstr(stdscr, 0, 2, "Scanning metadata...", curses.A_DIM)
             stdscr.refresh()
-            found, total = scan_meta_fields(dirs_for(settings["scope"]),
-                                            date_for(settings["days_ago"]))
+            (found, total), _ = scan_quietly(scan_meta_fields, dirs_for(settings["scope"]),
+                                             date_for(*when))
             start = settings["fields"] or [f for f, _ in found if f == "operator_name"]
             picked = curses_pick_fields(stdscr, found, total, start)
             if picked is not None:
                 settings["fields"] = picked
+        elif key == "sort":
+            settings["sort"] = next_sort(settings["sort"])
         elif key in ("score", "last"):
             settings[key] = not settings[key]
         elif key == "name":
-            settings["name"] = curses_prompt_str(
-                stdscr, "Station name (as labelled in the Shift Report)", default=settings["name"])
+            settings["name"] = curses_prompt_str(stdscr, NAME_PROMPT, default=settings["name"])
     save_settings(settings)
     if settings["name"] != old_name:
         save_station_name(settings["name"])
@@ -1634,33 +1617,54 @@ def tui_settings(stdscr, settings):
 REFRESH_SECONDS = 10
 
 
-def render_report(stdscr, lines):
+def split_report(lines):
+    """Split report lines into (intro, head, rows, foot, outro): the header and its
+    rule, the rows, the closing rule and TOTAL, and whatever sits before and after the
+    table. A report with no table is all intro."""
+    rules = [i for i, line in enumerate(lines) if line and set(line) == {"-"}]
+    if len(rules) < 2 or rules[0] == 0:
+        return lines, [], [], [], []
+    first, last = rules[0], rules[-1]
+    return (lines[:first - 1], lines[first - 1:first + 1], lines[first + 1:last],
+            lines[last:last + 2], lines[last + 2:])
+
+
+def render_report(stdscr, lines, top=0, left=0):
+    """Draw the report with its header and TOTAL held in place: the rows between them
+    scroll to `top`, and the table pans to `left` when it is wider than the window.
+    Returns (top, left, rows shown), the offsets held to what there is to show."""
     stdscr.erase()
     h, w = stdscr.getmaxyx()
-    draw_guide(stdscr, 0, f"enter refresh (auto every {REFRESH_SECONDS}s)   s settings   "
-                          "c code   q quit")
-    # The table sits between its first and last rule: header just above the first,
-    # TOTAL just below the last.
-    rules = [i for i, line in enumerate(lines) if line and set(line) == {"-"}]
-    header = rules[0] - 1 if rules else None
-    total = rules[-1] + 1 if rules else None
-    for i, line in enumerate(lines):
-        if i + 2 >= h:
-            break
-        if i == header:
-            attr = color(ACCENT_PAIR, curses.A_BOLD)
-        elif i == total:
-            attr = color(GOOD_PAIR, curses.A_BOLD)
-        elif i in rules or line.startswith(("Report generated", "Location", "Filtered to",
-                                             "Last checked")):
-            attr = curses.A_DIM
-        elif line.startswith("No session_meta"):
-            attr = color(WARN_PAIR, curses.A_BOLD)
-        else:
-            attr = curses.A_NORMAL
-        _addstr(stdscr, i + 2, 2, line[:max(w - 4, 0)], attr)
-    stdscr.refresh()
+    width = max(w - 4, 0)
+    intro, head, rows, foot, outro = split_report(lines)
+    # Besides the report there is the key guide and the blank under it.
+    room = max(h - 2 - len(intro) - len(head) - len(foot) - len(outro), 1)
+    top = max(0, min(top, len(rows) - room))
+    table_width = max(map(len, head + rows + foot), default=0)
+    left = max(0, min(left, table_width - width))
+    hints = []
+    if len(rows) > room:
+        hints.append(f"rows {top + 1}-{top + room} of {len(rows)}: up/down, pgup/pgdn")
+    if table_width > width:
+        hints.append("left/right to see the rest")
+    if hints:
+        # In place of the blank under TOTAL, so a short window loses it last.
+        outro = ["   ".join(hints)] + outro[1:]
 
+    def info(line):
+        warn = line.startswith(("No session", "Skipped "))
+        return color(WARN_PAIR, curses.A_BOLD) if warn else curses.A_DIM
+
+    styled = ([(line, info(line), 0) for line in intro]
+              + list(zip(head, (color(ACCENT_PAIR, curses.A_BOLD), curses.A_DIM), (left, left)))
+              + [(line, curses.A_NORMAL, left) for line in rows[top:top + room]]
+              + list(zip(foot, (curses.A_DIM, color(GOOD_PAIR, curses.A_BOLD)), (left, left)))
+              + [(line, info(line), 0) for line in outro])
+    draw_guide(stdscr, 0, "enter refresh   s settings   c code   o sort   q quit")
+    for y, (line, attr, pan) in enumerate(styled, 2):
+        _addstr(stdscr, y, 2, line[pan:pan + width], attr)
+    stdscr.refresh()
+    return top, left, room
 
 
 def draw_qr_row(stdscr, y, x, cells):
@@ -1694,14 +1698,21 @@ def tui_code(stdscr, settings):
     colours, since an inverted QR code is one most phones will not read. A window too
     small for the whole QR code says so and shows just the text: a clipped one scans
     as nothing. The scan runs at level 0 -- one row per operator, matching what a
-    station block holds.
+    station block holds. A filter spanning several days gives the code for its last
+    day, since a code stands for one day's report.
     """
+    if not (os.environ.get("RF_STATION", "").strip() or read_station_name()):
+        # Never named: the hostname is rarely the label the Shift Report knows this
+        # station by, so ask once and remember the answer.
+        settings["name"] = curses_prompt_str(stdscr, NAME_PROMPT, default=settings["name"])
+        save_station_name(settings["name"])
+
     stdscr.erase()
     _addstr(stdscr, 0, 2, "Building code...", curses.A_DIM)
     stdscr.refresh()
 
     target_date = date_for(settings["days_ago"])
-    stats = gather_stats(dirs_for(settings["scope"]), target_date, 0)
+    stats, _ = scan_quietly(gather_stats, dirs_for(settings["scope"]), target_date, 0)
     payload = build_code_payload(stats, target_date, settings["name"])
     code = encode_code_rf2(payload)
     try:
@@ -1758,82 +1769,109 @@ def tui_results(stdscr, settings):
     """Show the report and keep the TUI open, re-scanning every REFRESH_SECONDS and
     every time Enter is pressed -- so an operator can leave it up while a session
     records and check progress live.
+    Up/down and pgup/pgdn scroll the rows under a fixed header and TOTAL; left/right
+    pan a table wider than the window. Press o to change the row order.
     Press s for the settings page: time, data, fields to group by (in the order
-    ticked), the Score and Last columns, and the station name.
+    ticked), the row order, the Score and Last columns, and the station name.
     Press c for the Shift Report code covering the same filters, as a QR code."""
-    timed_out = False
+    top = left = 0
+    quiet = False  # an auto refresh, which scans without touching the screen
+    blank = True   # nothing of the report is up to leave on screen while scanning
     while True:
-        # A refresh nobody asked for leaves the old report up while it scans, so a
-        # board left on a wall does not blank out every few seconds.
-        if not timed_out:
-            stdscr.erase()
-            _addstr(stdscr, 0, 2, "Refreshing...", curses.A_DIM)
+        # The old report stays up while a new one is read, so a board left on a wall
+        # does not blank out every few seconds.
+        if not quiet:
+            if blank:
+                stdscr.erase()
+            _addstr(stdscr, 1, 2, "Refreshing...", curses.A_DIM)
             stdscr.refresh()
-        timed_out = False
+        quiet = blank = False
 
-        days_ago = settings["days_ago"]
-        target_date = date_for(days_ago)
+        when = settings["days_ago"], settings["days"]
         dirs = dirs_for(settings["scope"])
-        stats = gather_stats(dirs, target_date, 0, settings["fields"])
-        filter_desc = f"{target_date} ({days_ago} day(s) ago)" if target_date is not None else None
-        lines = format_report(stats, filter_desc, 0, settings["fields"],
-                              score=settings["score"], last=settings["last"])
-        lines.insert(1, f"Location: {location_desc(dirs)}")
-        lines += ["", f"Last checked: {datetime.now():%H:%M:%S}"]
+        stats, skipped = scan_quietly(gather_stats, dirs, date_for(*when), 0, settings["fields"])
+        checked = datetime.now()
 
+        def report():
+            lines = format_report(stats, describe_filter(*when), 0, settings["fields"],
+                                  score=settings["score"], last=settings["last"],
+                                  sort=settings["sort"], human=True)
+            # Stamped with the scan, not with each redraw a sort change asks for.
+            lines[0] = f"Report generated: {checked:%Y-%m-%d %H:%M:%S}"
+            if not stats:
+                lines[-1] = (f"No sessions found for {when_label(*when)}. "
+                             "Press s to change the time or location.")
+            lines.insert(1, f"Location: {location_desc(dirs)}")
+            lines += ["", f"Last checked: {checked:%H:%M:%S} (every {REFRESH_SECONDS}s)   "
+                          f"sorted by {settings['sort']}"]
+            if skipped:
+                lines.append(f"Skipped {skipped} session(s) with an unreadable session_meta.json")
+            return lines
+
+        lines = report()
         # Counted from the scan, not from the last keypress, so a resize or a stray
         # key does not push the next refresh back.
         deadline = time.monotonic() + REFRESH_SECONDS
         while True:
-            render_report(stdscr, lines)
+            top, left, page = render_report(stdscr, lines, top, left)
             # Wait for a key only until the refresh is due, then go back to blocking:
             # the screens opened from here wait on a key for as long as it takes.
             stdscr.timeout(max(0, int((deadline - time.monotonic()) * 1000)))
             key = stdscr.getch()
             stdscr.timeout(-1)
             if key == -1:
-                timed_out = True
+                quiet = True
                 break  # refresh on its own
             ch = key_char(key)
             if key in (curses.KEY_ENTER, 10, 13):
                 break  # refresh
-            if ch == "c":
-                tui_code(stdscr, settings)
-                continue  # back to the report, refreshing at once if it came due meanwhile
             if ch == "s":
                 tui_settings(stdscr, settings)
+                blank = True
                 break  # re-gather with the (possibly updated) settings
             if key == 27 or ch == "q":
                 return  # quit
+            if ch == "c":
+                tui_code(stdscr, settings)  # then refreshing at once if it came due meanwhile
+            elif ch == "o":
+                settings["sort"] = next_sort(settings["sort"])
+                save_settings(settings)
+                lines, top = report(), 0
+            elif key == curses.KEY_UP or ch == "k":
+                top -= 1
+            elif key == curses.KEY_DOWN or ch == "j":
+                top += 1
+            elif key == curses.KEY_PPAGE:
+                top -= page
+            elif key == curses.KEY_NPAGE or ch == " ":
+                top += page
+            elif key == curses.KEY_LEFT or ch == "h":
+                left -= 8
+            elif key == curses.KEY_RIGHT or ch == "l":
+                left += 8
 
 
 def tui_app(stdscr):
     curses.curs_set(0)
     init_colors()
-    settings = load_settings()
-    wizard_result = tui_wizard(stdscr, settings["scope"], settings["days_ago"])
-    if wizard_result is None:
-        return True  # cancelled before ever showing a report
-    settings["scope"], settings["days_ago"] = wizard_result
-    save_settings(settings)
-    tui_results(stdscr, settings)
-    return False
+    # Straight to the report, as it was last left: a board comes back on its own.
+    tui_results(stdscr, load_settings())
 
 
 def tui_main():
     # curses needs the terminal's own encoding to draw the QR code's block characters.
     locale.setlocale(locale.LC_ALL, "")
+    # ncurses holds Esc for a full second by default, in case it is the start of an
+    # arrow key's sequence. A local terminal delivers those within a millisecond or two.
+    os.environ.setdefault("ESCDELAY", "25")
     try:
-        cancelled = curses.wrapper(tui_app)
+        curses.wrapper(tui_app)
     except KeyboardInterrupt:
-        print("Cancelled.")
-        return
-    if cancelled:
         print("Cancelled.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1 and sys.stdout.isatty():
-        tui_main()
-    else:
-        main()
+    # The board is all there is: nothing here prints a report for a pipe or a script.
+    if len(sys.argv) > 1 or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("stats.py is interactive and takes no options: run `python3 stats.py` in a terminal.")
+    tui_main()
