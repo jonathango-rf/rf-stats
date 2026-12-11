@@ -27,11 +27,22 @@ folder, which `session_meta.json` fields to group by (rows group in the order yo
 tick them), the row order, the Score and Last columns, and the station name.
 Settings are saved to `~/.rf-stats.json`.
 
-Press `w` to save a CSV to `records/rf-stats-<station>-<date>-<time>.csv`, in the
-folder `stats.py` lives in (git ignores it):
-one row per session behind the board (same time and data folder), with its time,
-duration in seconds, score, every `session_meta.json` field but `event_object` as
-a column, and a last `metadata` column holding the whole `session_meta.json` as JSON.
+Press `w` to save the sessions behind the board (same time and data folder) to
+`records/rf-stats-<station>-<day>.csv`, in the folder `stats.py` lives in (git
+ignores it). Each day has one file, and a board spanning several days fills one
+per day. Saving only ever adds: a session already in a day's file is skipped, and
+one since deleted from disk keeps its row. A row is one session:
+
+| Column | From |
+|---|---|
+| `datetime` | when `session_meta.json` was written |
+| `task_type`, `operator`, `robot_id` | `task_type`, `operator_name`, `robot_id` |
+| `amount` | `item_number` |
+| `average_time` | the session's duration in seconds |
+| `metadata` | the whole `session_meta.json` as JSON |
+
+A session counts as already saved when its first four columns match a row, so
+keep those as they are if you edit a file by hand.
 
 ## Handing numbers to the Shift Report
 

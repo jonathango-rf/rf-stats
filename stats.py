@@ -382,38 +382,57 @@ def iter_sessions(dirs, target_date, durations=True):
                        session_score(session_dir), mtime, data)
 
 
-def export_csv(dirs, target_date, path):
-    """Write one row per session to path as CSV and return how many: when it was
-    recorded, its duration and score, then every session_meta.json field any of them
-    carries bar event_object, as meta_value reads it, and last the whole
-    session_meta.json as JSON -- event_object and nested fields included, which get no
-    column of their own. Unlike the board's rows
-    nothing is grouped, so a spreadsheet can pivot on any field."""
-    sessions = list(iter_sessions(dirs, target_date))
-    fields = []
-    for *_, data in sessions:
-        fields += [f for f in data if f not in fields and f != "event_object"
-                   and meta_value(data, f) is not None]
-    with open(path, "w", newline="") as f:
-        out = csv.writer(f)
-        out.writerow(["time", "duration_s", "score"] + fields + ["metadata"])
-        for *_, duration, score, mtime, data in sessions:
-            out.writerow([f"{datetime.fromtimestamp(mtime):%Y-%m-%d %H:%M:%S}",
-                          "" if duration is None else f"{duration:.2f}",
-                          "" if score is None else score]
-                         + [meta_value(data, f) or "" for f in fields]
-                         + [json.dumps(data, ensure_ascii=False)])
-    return len(sessions)
-
-
 RECORDS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "records")
 
 
-def export_path(name):
-    """Where a saved CSV goes: records/ beside this script, named for the station and
-    the moment."""
-    name = re.sub(r"[^\w.-]+", "_", name)
-    return os.path.join(RECORDS_DIR, f"rf-stats-{name}-{datetime.now():%Y%m%d-%H%M%S}.csv")
+def export_path(name, day):
+    """A day's CSV: records/ beside this script, named for the station and the day."""
+    return os.path.join(RECORDS_DIR, "rf-stats-%s-%s.csv" % (re.sub(r"[^\w.-]+", "_", name), day))
+
+
+EXPORT_COLUMNS = ["datetime", "task_type", "operator", "robot_id", "amount", "average_time",
+                  "metadata"]
+
+
+def export_csv(dirs, target_date, name):
+    """Add the sessions to the CSVs in records/, one file per day they were recorded on,
+    and return (added, already there). A file is only ever appended to: a session
+    already in it is skipped, and one no longer on disk keeps its row.
+
+    A row is one session: when it was recorded, its task_type, operator_name, robot_id,
+    item_number (as amount) and duration in seconds (as average_time), then the whole
+    session_meta.json as JSON."""
+    by_day = defaultdict(list)
+    for *_, duration, score, mtime, data in iter_sessions(dirs, target_date):
+        moment = datetime.fromtimestamp(mtime)  # the day the date filter files it under
+        by_day[moment.date()].append(
+            [f"{moment:%Y-%m-%d %H:%M:%S}"]
+            + [meta_value(data, f) or "" for f in ("task_type", "operator_name", "robot_id",
+                                                   "item_number")]
+            + ["" if duration is None else f"{duration:.2f}", json.dumps(data, ensure_ascii=False)])
+    os.makedirs(RECORDS_DIR, exist_ok=True)
+    added = already = 0
+    for day, rows in by_day.items():
+        path = export_path(name, day)
+        # shortcut: a session is known by its first four columns (when, task, who, robot),
+        # so two alike within one second count as one; add a session id column if they can.
+        try:
+            with open(path, newline="") as f:
+                seen = {tuple(row[:4]) for row in csv.reader(f)}
+        except FileNotFoundError:
+            seen = set()
+        with open(path, "a", newline="") as f:
+            out = csv.writer(f)
+            if not seen:
+                out.writerow(EXPORT_COLUMNS)
+            for row in sorted(rows):
+                if tuple(row[:4]) in seen:
+                    already += 1
+                else:
+                    seen.add(tuple(row[:4]))
+                    out.writerow(row)
+                    added += 1
+    return added, already
 
 
 def gather_stats(dirs, target_date, level=0, fields=None):
@@ -1808,7 +1827,7 @@ def tui_results(stdscr, settings):
     Press s for the settings page: time, data, fields to group by (in the order
     ticked), the row order, the Score and Last columns, and the station name.
     Press c for the Shift Report code covering the same filters, as a QR code.
-    Press w to write every session behind the report to a CSV in records/."""
+    Press w to add every session behind the report to records/, a CSV per day."""
     top = left = 0
     saved = ""  # how the last save went, kept under the report
     quiet = False  # an auto refresh, which scans without touching the screen
@@ -1878,11 +1897,11 @@ def tui_results(stdscr, settings):
             elif ch == "w":
                 _addstr(stdscr, 1, 2, "Saving...", curses.A_DIM)
                 stdscr.refresh()
-                path = export_path(settings["name"])
                 try:
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    count, _ = scan_quietly(export_csv, dirs, date_for(*when), path)
-                    saved = f"Saved {count} session(s) to {path}"
+                    (added, already), _ = scan_quietly(export_csv, dirs, date_for(*when),
+                                                       settings["name"])
+                    saved = (f"Saved {added} new session(s) to {RECORDS_DIR} "
+                             f"({already} already there)")
                 except OSError as e:
                     saved = f"Could not save: {e}"
                 lines = report()
