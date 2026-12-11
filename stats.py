@@ -382,6 +382,37 @@ def iter_sessions(dirs, target_date, durations=True):
                        session_score(session_dir), mtime, data)
 
 
+def export_csv(dirs, target_date, path):
+    """Write one row per session to path as CSV and return how many: when it was
+    recorded, its duration and score, then every session_meta.json field any of them
+    carries bar event_object, as meta_value reads it, and last the whole
+    session_meta.json as JSON -- event_object and nested fields included, which get no
+    column of their own. Unlike the board's rows
+    nothing is grouped, so a spreadsheet can pivot on any field."""
+    sessions = list(iter_sessions(dirs, target_date))
+    fields = []
+    for *_, data in sessions:
+        fields += [f for f in data if f not in fields and f != "event_object"
+                   and meta_value(data, f) is not None]
+    with open(path, "w", newline="") as f:
+        out = csv.writer(f)
+        out.writerow(["time", "duration_s", "score"] + fields + ["metadata"])
+        for *_, duration, score, mtime, data in sessions:
+            out.writerow([f"{datetime.fromtimestamp(mtime):%Y-%m-%d %H:%M:%S}",
+                          "" if duration is None else f"{duration:.2f}",
+                          "" if score is None else score]
+                         + [meta_value(data, f) or "" for f in fields]
+                         + [json.dumps(data, ensure_ascii=False)])
+    return len(sessions)
+
+
+def export_path(name):
+    """Where a saved CSV goes: Downloads, named for the station and the moment."""
+    name = re.sub(r"[^\w.-]+", "_", name)
+    return os.path.join(os.path.expanduser("~/Downloads"),
+                        f"rf-stats-{name}-{datetime.now():%Y%m%d-%H%M%S}.csv")
+
+
 def gather_stats(dirs, target_date, level=0, fields=None):
     """Tally session stats at one of four breakdown levels:
 
@@ -1652,7 +1683,7 @@ def render_report(stdscr, lines, top=0, left=0):
         outro = ["   ".join(hints)] + outro[1:]
 
     def info(line):
-        warn = line.startswith(("No session", "Skipped "))
+        warn = line.startswith(("No session", "Skipped ", "Could not save"))
         return color(WARN_PAIR, curses.A_BOLD) if warn else curses.A_DIM
 
     styled = ([(line, info(line), 0) for line in intro]
@@ -1660,7 +1691,7 @@ def render_report(stdscr, lines, top=0, left=0):
               + [(line, curses.A_NORMAL, left) for line in rows[top:top + room]]
               + list(zip(foot, (curses.A_DIM, color(GOOD_PAIR, curses.A_BOLD)), (left, left)))
               + [(line, info(line), 0) for line in outro])
-    draw_guide(stdscr, 0, "enter refresh   s settings   c code   o sort   q quit")
+    draw_guide(stdscr, 0, "enter refresh   s settings   c code   o sort   w save   q quit")
     for y, (line, attr, pan) in enumerate(styled, 2):
         _addstr(stdscr, y, 2, line[pan:pan + width], attr)
     stdscr.refresh()
@@ -1773,8 +1804,10 @@ def tui_results(stdscr, settings):
     pan a table wider than the window. Press o to change the row order.
     Press s for the settings page: time, data, fields to group by (in the order
     ticked), the row order, the Score and Last columns, and the station name.
-    Press c for the Shift Report code covering the same filters, as a QR code."""
+    Press c for the Shift Report code covering the same filters, as a QR code.
+    Press w to write every session behind the report to a CSV in Downloads."""
     top = left = 0
+    saved = ""  # how the last save went, kept under the report
     quiet = False  # an auto refresh, which scans without touching the screen
     blank = True   # nothing of the report is up to leave on screen while scanning
     while True:
@@ -1806,6 +1839,8 @@ def tui_results(stdscr, settings):
                           f"sorted by {settings['sort']}"]
             if skipped:
                 lines.append(f"Skipped {skipped} session(s) with an unreadable session_meta.json")
+            if saved:
+                lines.append(saved)
             return lines
 
         lines = report()
@@ -1837,6 +1872,17 @@ def tui_results(stdscr, settings):
                 settings["sort"] = next_sort(settings["sort"])
                 save_settings(settings)
                 lines, top = report(), 0
+            elif ch == "w":
+                _addstr(stdscr, 1, 2, "Saving...", curses.A_DIM)
+                stdscr.refresh()
+                path = export_path(settings["name"])
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    count, _ = scan_quietly(export_csv, dirs, date_for(*when), path)
+                    saved = f"Saved {count} session(s) to {path}"
+                except OSError as e:
+                    saved = f"Could not save: {e}"
+                lines = report()
             elif key == curses.KEY_UP or ch == "k":
                 top -= 1
             elif key == curses.KEY_DOWN or ch == "j":

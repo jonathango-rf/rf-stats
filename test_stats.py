@@ -273,6 +273,20 @@ class ScanTests(Base):
                      head=90, score=2)
         return [self.path("d")]
 
+    def test_export_csv_has_a_row_per_session_and_a_column_per_field(self):
+        out = self.path("out.csv")
+        self.assertEqual(stats.export_csv(self.fixture(), None, out), 3)
+        with open(out, newline="") as f:
+            rows = [r[1:] for r in stats.csv.reader(f)]  # the time column aside
+        self.assertEqual([r[:-1] for r in rows], [
+            ["duration_s", "score", "operator_name", "task_type", "k"],
+            ["1.00", "4.0", "Jonathan", "pick", ""],
+            ["2.00", "", "jonathan", "", ""],
+            ["3.00", "2.0", "Bob", "place", "v"]])
+        self.assertEqual(rows[0][-1], "metadata")
+        self.assertEqual(json.loads(rows[3][-1]),
+                         {"operator_name": "Bob", "task_type": "place", "event_object": "E2", "k": "v"})
+
     def test_grouping_levels_and_fields(self):
         dirs = self.fixture()
         cases = [
@@ -595,6 +609,16 @@ class TuiTests(Base):
         for text in ("operator_name", "op00", "op01", "TOTAL", "Location: " + self.path("data")):
             self.assertIn(text, snap)
         self.assertNotIn("When?", snap)
+
+    def test_w_saves_a_csv_to_downloads(self):
+        self.save()
+        self.ops(2)
+        s = self.drive(["w", ("snap", "a"), "q"], w=300)
+        saved = stats.glob.glob(self.path("Downloads/rf-stats-*.csv"))
+        self.assertEqual(len(saved), 1)
+        self.assertIn("Saved 2 session(s) to " + saved[0], s.snaps["a"])
+        with open(saved[0]) as f:
+            self.assertEqual(len(f.readlines()), 3)
 
     def test_scrolling_keeps_header_and_total(self):
         self.save()

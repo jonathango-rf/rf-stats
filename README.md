@@ -27,6 +27,11 @@ folder, which `session_meta.json` fields to group by (rows group in the order yo
 tick them), the row order, the Score and Last columns, and the station name.
 Settings are saved to `~/.rf-stats.json`.
 
+Press `w` to save a CSV to `~/Downloads/rf-stats-<station>-<date>-<time>.csv`:
+one row per session behind the board (same time and data folder), with its time,
+duration in seconds, score, every `session_meta.json` field but `event_object` as
+a column, and a last `metadata` column holding the whole `session_meta.json` as JSON.
+
 ## Handing numbers to the Shift Report
 
 Press `c` for the day as one pasteable code, so numbers never have to be retyped
