@@ -286,12 +286,12 @@ class ScanTests(Base):
 
         self.assertEqual(stats.export_csv(dirs, None, "st 1"), (4, 0))
         self.assertEqual([r[1:-1] for r in rows()], [
-            ["task_type", "operator", "robot_id", "amount", "average_time"],
-            ["pick", "Jonathan", "", "", "1.00"],
-            ["", "jonathan", "", "", "2.00"],
-            ["place", "Bob", "", "", "3.00"]])
+            ["task_type", "operator", "robot_id", "duration_s"],
+            ["pick", "Jonathan", "", "1.00"],
+            ["", "jonathan", "", "2.00"],
+            ["place", "Bob", "", "3.00"]])
         self.assertEqual(rows(1)[0], stats.EXPORT_COLUMNS)
-        self.assertEqual(rows(1)[1][1:-1], ["", "Zed", "UR3", "4", "1.00"])
+        self.assertEqual(rows(1)[1][1:-1], ["", "Zed", "UR3", "1.00"])
         self.assertEqual(json.loads(rows(1)[1][-1]),
                          {"operator_name": "Zed", "robot_id": "UR3", "item_number": 4, "layout": {"x": 1}})
 

@@ -390,8 +390,7 @@ def export_path(name, day):
     return os.path.join(RECORDS_DIR, "rf-stats-%s-%s.csv" % (re.sub(r"[^\w.-]+", "_", name), day))
 
 
-EXPORT_COLUMNS = ["datetime", "task_type", "operator", "robot_id", "amount", "average_time",
-                  "metadata"]
+EXPORT_COLUMNS = ["datetime", "task_type", "operator", "robot_id", "duration_s", "metadata"]
 
 
 def export_csv(dirs, target_date, name):
@@ -399,16 +398,14 @@ def export_csv(dirs, target_date, name):
     and return (added, already there). A file is only ever appended to: a session
     already in it is skipped, and one no longer on disk keeps its row.
 
-    A row is one session: when it was recorded, its task_type, operator_name, robot_id,
-    item_number (as amount) and duration in seconds (as average_time), then the whole
-    session_meta.json as JSON."""
+    A row is one session: when it was recorded, its task_type, operator_name, robot_id
+    and duration in seconds, then the whole session_meta.json as JSON."""
     by_day = defaultdict(list)
     for *_, duration, score, mtime, data in iter_sessions(dirs, target_date):
         moment = datetime.fromtimestamp(mtime)  # the day the date filter files it under
         by_day[moment.date()].append(
             [f"{moment:%Y-%m-%d %H:%M:%S}"]
-            + [meta_value(data, f) or "" for f in ("task_type", "operator_name", "robot_id",
-                                                   "item_number")]
+            + [meta_value(data, f) or "" for f in ("task_type", "operator_name", "robot_id")]
             + ["" if duration is None else f"{duration:.2f}", json.dumps(data, ensure_ascii=False)])
     os.makedirs(RECORDS_DIR, exist_ok=True)
     added = already = 0

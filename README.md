@@ -37,8 +37,7 @@ one since deleted from disk keeps its row. A row is one session:
 |---|---|
 | `datetime` | when `session_meta.json` was written |
 | `task_type`, `operator`, `robot_id` | `task_type`, `operator_name`, `robot_id` |
-| `amount` | `item_number` |
-| `average_time` | the session's duration in seconds |
+| `duration_s` | the session's duration in seconds |
 | `metadata` | the whole `session_meta.json` as JSON |
 
 A session counts as already saved when its first four columns match a row, so
