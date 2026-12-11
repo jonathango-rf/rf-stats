@@ -406,11 +406,14 @@ def export_csv(dirs, target_date, path):
     return len(sessions)
 
 
+RECORDS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "records")
+
+
 def export_path(name):
-    """Where a saved CSV goes: Downloads, named for the station and the moment."""
+    """Where a saved CSV goes: records/ beside this script, named for the station and
+    the moment."""
     name = re.sub(r"[^\w.-]+", "_", name)
-    return os.path.join(os.path.expanduser("~/Downloads"),
-                        f"rf-stats-{name}-{datetime.now():%Y%m%d-%H%M%S}.csv")
+    return os.path.join(RECORDS_DIR, f"rf-stats-{name}-{datetime.now():%Y%m%d-%H%M%S}.csv")
 
 
 def gather_stats(dirs, target_date, level=0, fields=None):
@@ -1805,7 +1808,7 @@ def tui_results(stdscr, settings):
     Press s for the settings page: time, data, fields to group by (in the order
     ticked), the row order, the Score and Last columns, and the station name.
     Press c for the Shift Report code covering the same filters, as a QR code.
-    Press w to write every session behind the report to a CSV in Downloads."""
+    Press w to write every session behind the report to a CSV in records/."""
     top = left = 0
     saved = ""  # how the last save went, kept under the report
     quiet = False  # an auto refresh, which scans without touching the screen

@@ -95,6 +95,7 @@ class Base(unittest.TestCase):
         self.seq = 0
         for p in (mock.patch.multiple(stats, STATION_FILE=os.path.join(self.tmp, "station"),
                                       SETTINGS_FILE=os.path.join(self.tmp, "settings.json"),
+                                      RECORDS_DIR=os.path.join(self.tmp, "records"),
                                       CORE_APPS=os.path.join(self.tmp, "core"),
                                       LOCAL_CORE_APPS=os.path.join(self.tmp, "local")),
                   mock.patch.dict(os.environ, {"HOME": self.tmp})):
@@ -610,11 +611,11 @@ class TuiTests(Base):
             self.assertIn(text, snap)
         self.assertNotIn("When?", snap)
 
-    def test_w_saves_a_csv_to_downloads(self):
+    def test_w_saves_a_csv_to_records(self):
         self.save()
         self.ops(2)
         s = self.drive(["w", ("snap", "a"), "q"], w=300)
-        saved = stats.glob.glob(self.path("Downloads/rf-stats-*.csv"))
+        saved = stats.glob.glob(self.path("records/rf-stats-*.csv"))
         self.assertEqual(len(saved), 1)
         self.assertIn("Saved 2 session(s) to " + saved[0], s.snaps["a"])
         with open(saved[0]) as f:

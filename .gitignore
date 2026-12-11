@@ -7,3 +7,4 @@ __pycache__/
 
 # Per-machine Claude Code permissions.
 .claude/settings.local.json
+records/
