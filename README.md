@@ -24,7 +24,7 @@ window, and `o` changes the row order (name, sessions, time). Sessions whose
 
 Press `s` for one settings page: time (a day, the last 7 days, or all time), data
 folder, which `session_meta.json` fields to group by (rows group in the order you
-tick them), the row order, the Score and Last columns, and the station name.
+tick them; fields inside nested objects list as `camera_fps.head`), the row order, the Score and Last columns, and the station name.
 Settings are saved to `~/.rf-stats.json`.
 
 Press `w` to save the sessions behind the board (same time and data folder) to

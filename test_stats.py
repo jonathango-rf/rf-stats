@@ -365,6 +365,16 @@ class ScanTests(Base):
         self.assertEqual((fields, total), ([("operator_name", 2)], 2))
 
 
+    def test_nested_fields(self):
+        self.session("d/a", {"operator_name": "a", "camera_fps": {"head": 30, "wrist": {"left": 60}}})
+        self.session("d/b", {"operator_name": "b", "camera_fps": {"head": 15}, "a.b": "flat"})
+        fields, _ = stats.scan_meta_fields([self.path("d")], None)
+        self.assertEqual(dict(fields), {"operator_name": 2, "camera_fps.head": 2,
+                                        "camera_fps.wrist.left": 1, "a.b": 1})
+        got = stats.gather_stats([self.path("d")], None, fields=["camera_fps.head", "camera_fps.wrist.left"])
+        self.assertEqual(set(got), {("30", "60"), ("15", "-")})
+
+
 class ReportTests(Base):
     def stats0(self):
         return {("alice",): srow(["Alice"], 2, [30.0, 36.0], [4.0, 3.0], 100.0, 36.0),

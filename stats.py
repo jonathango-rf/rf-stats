@@ -322,15 +322,29 @@ def event_label(data):
 def meta_value(data, field):
     """One session_meta.json field as a row label, or None if absent/empty.
 
-    Lists of plain values join with "+" like event_object does; nested objects
-    (layout, camera_fps, ...) can't label a row, so they count as absent."""
+    A dotted field (camera_fps.head) reads inside nested objects. Lists of plain
+    values join with "+" like event_object does; a nested object itself
+    (layout, camera_fps, ...) can't label a row, so it counts as absent."""
     value = data.get(field)
+    if value is None and "." in field:
+        value = data
+        for part in field.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
     if isinstance(value, list):
         value = [str(x) for x in value if x not in (None, "") and not isinstance(x, (dict, list))]
         return "+".join(value) or None
     if value is None or value == "" or isinstance(value, dict):
         return None
     return str(value)
+
+
+def meta_paths(data, prefix=""):
+    """Every field in a session's metadata, with those inside nested objects as a.b."""
+    for key, value in data.items():
+        if isinstance(value, dict):
+            yield from meta_paths(value, f"{prefix}{key}.")
+        else:
+            yield prefix + key
 
 
 def scan_meta_fields(dirs, target_date):
@@ -342,7 +356,7 @@ def scan_meta_fields(dirs, target_date):
     total = 0
     for *_, data in iter_sessions(dirs, target_date, durations=False):
         total += 1
-        for field in data:
+        for field in meta_paths(data):
             if meta_value(data, field) is not None:
                 counts[field] = counts.get(field, 0) + 1
     return list(counts.items()), total
