@@ -27,21 +27,22 @@ folder, which `session_meta.json` fields to group by (rows group in the order yo
 tick them; fields inside nested objects list as `camera_fps.head`), the row order, the Score and Last columns, and the station name.
 Settings are saved to `~/.rf-stats.json`.
 
-Press `w` to save the sessions behind the board (same time and data folder) to
-`records/rf-stats-<station>-<day>.csv`, in the folder `stats.py` lives in (git
-ignores it). Each day has one file, and a board spanning several days fills one
-per day. Saving only ever adds: a session already in a day's file is skipped, and
-one since deleted from disk keeps its row. A row is one session:
+Every refresh (the 10 second one, Enter, or `w`) saves the sessions behind the
+board (same time and data folder) to `records/rf-stats-<station>-<day>.json`, in
+the folder `stats.py` lives in (git ignores it). Each day has one file, and a
+board spanning several days fills one per day. Saving only ever adds: a session
+already in a day's file is skipped, and one since deleted from disk stays. A file
+is a list with one object per session:
 
-| Column | From |
+| Key | From |
 |---|---|
 | `datetime` | when `session_meta.json` was written |
 | `task_type`, `operator`, `robot_id` | `task_type`, `operator_name`, `robot_id` |
-| `duration_s` | the session's duration in seconds |
-| `metadata` | the whole `session_meta.json` as JSON |
+| `duration_s` | the session's duration in seconds, or `null` |
+| `metadata` | the whole `session_meta.json` |
 
-A session counts as already saved when its first four columns match a row, so
-keep those as they are if you edit a file by hand.
+A session counts as already saved when its first four keys match one in the file,
+so keep those as they are if you edit a file by hand.
 
 ## Handing numbers to the Shift Report
 

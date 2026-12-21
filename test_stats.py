@@ -274,36 +274,38 @@ class ScanTests(Base):
                      head=90, score=2)
         return [self.path("d")]
 
-    def test_export_csv_adds_to_a_file_per_day_and_never_repeats_or_removes(self):
+    def test_export_json_adds_to_a_file_per_day_and_never_repeats_or_removes(self):
         dirs = self.fixture()
-        self.session("d/z", {"operator_name": "Zed", "robot_id": "UR3", "item_number": 4, "layout": {"x": 1}},
-                     head=30, days=1)
+        zed = {"operator_name": "Zed", "robot_id": "UR3", "item_number": 4, "layout": {"x": 1}}
+        self.session("d/z", zed, head=30, days=1)
 
         def rows(days_ago=0):
             day = date.today() - timedelta(days=days_ago)
-            with open(self.path("records/rf-stats-st_1-%s.csv" % day), newline="") as f:
-                return list(stats.csv.reader(f))
+            with open(self.path("records/rf-stats-st_1-%s.json" % day)) as f:
+                return json.load(f)
 
-        self.assertEqual(stats.export_csv(dirs, None, "st 1"), (4, 0))
-        self.assertEqual([r[1:-1] for r in rows()], [
-            ["task_type", "operator", "robot_id", "duration_s"],
-            ["pick", "Jonathan", "", "1.00"],
-            ["", "jonathan", "", "2.00"],
-            ["place", "Bob", "", "3.00"]])
-        self.assertEqual(rows(1)[0], stats.EXPORT_COLUMNS)
-        self.assertEqual(rows(1)[1][1:-1], ["", "Zed", "UR3", "1.00"])
-        self.assertEqual(json.loads(rows(1)[1][-1]),
-                         {"operator_name": "Zed", "robot_id": "UR3", "item_number": 4, "layout": {"x": 1}})
+        def brief(row):
+            return [row[k] for k in ("task_type", "operator", "robot_id", "duration_s")]
+
+        self.assertEqual(stats.export_json(dirs, None, "st 1"), (4, 0))
+        self.assertEqual([brief(r) for r in rows()], [
+            ["pick", "Jonathan", "", 1.0],
+            ["", "jonathan", "", 2.0],
+            ["place", "Bob", "", 3.0]])
+        self.assertEqual(list(rows(1)[0]), list(stats.EXPORT_KEY) + ["duration_s", "metadata"])
+        self.assertEqual(brief(rows(1)[0]), ["", "Zed", "UR3", 1.0])
+        self.assertEqual(rows(1)[0]["metadata"], zed)
 
         before = rows(), rows(1)
-        self.assertEqual(stats.export_csv(dirs, None, "st 1"), (0, 4))
+        self.assertEqual(stats.export_json(dirs, None, "st 1"), (0, 4))
         self.assertEqual((rows(), rows(1)), before)
 
         os.remove(self.path("d/a/session_meta.json"))  # gone from disk, kept in the file
         self.session("d/n", {"operator_name": "New"}, head=30)
-        self.assertEqual(stats.export_csv(dirs, None, "st 1"), (1, 3))
-        self.assertEqual([r[2] for r in rows()], ["operator", "Jonathan", "jonathan", "Bob", "New"])
+        self.assertEqual(stats.export_json(dirs, None, "st 1"), (1, 3))
+        self.assertEqual([r["operator"] for r in rows()], ["Jonathan", "jonathan", "Bob", "New"])
         self.assertEqual(rows(1), before[1])
+        self.assertEqual([n for n in os.listdir(self.path("records")) if n.endswith(".tmp")], [])
 
     def test_grouping_levels_and_fields(self):
         dirs = self.fixture()
@@ -638,23 +640,36 @@ class TuiTests(Base):
             self.assertIn(text, snap)
         self.assertNotIn("When?", snap)
 
-    def test_w_saves_a_csv_per_day_to_records(self):
+    def test_every_refresh_saves_a_json_per_day_to_records(self):
         self.save()
         self.ops(2)
         self.session("data/old", {"operator_name": "old"}, head=30, days=1)
-        s = self.drive(["w", ("snap", "a"), "w", ("snap", "b"), "q"], w=300)
+        s = self.drive([("snap", "a"), 10, ("snap", "b"), "w", ("snap", "c"), "q"], w=300)
         where = " new session(s) to %s " % self.path("records")
         self.assertIn("Saved 3" + where + "(0 already there)", s.snaps["a"])
-        self.assertIn("Saved 0" + where + "(3 already there)", s.snaps["b"])
+        for snap in "bc":
+            self.assertIn("Saved 0" + where + "(3 already there)", s.snaps[snap])
         self.assertEqual(sorted(os.listdir(self.path("records"))),
-                         ["rf-stats-%s-%s.csv" % (stats.station_name(), date.today() - timedelta(days=d))
+                         ["rf-stats-%s-%s.json" % (stats.station_name(), date.today() - timedelta(days=d))
                           for d in (1, 0)])
+
+    def test_a_records_file_that_cannot_be_read_is_reported_and_left_alone(self):
+        self.save()
+        self.ops(1)
+        os.makedirs(self.path("records"))
+        path = stats.export_path(stats.station_name(), date.today())
+        with open(path, "w") as f:
+            f.write("{not json")
+        s = self.drive([("snap", "a"), "q"], w=300)
+        self.assertIn("Could not save: ", s.snaps["a"])
+        with open(path) as f:
+            self.assertEqual(f.read(), "{not json")
 
     def test_scrolling_keeps_header_and_total(self):
         self.save()
         self.ops(30)
         keys = [("snap", "top"), "j", ("snap", "j"), curses.KEY_NPAGE, ("snap", "pgdn"), "q"]
-        snaps = self.drive(keys, h=14).snaps
+        snaps = self.drive(keys, h=15).snaps
         for name, hint, shown, hidden in [("top", "rows 1-3 of 30", "op00", "op03"),
                                           ("j", "rows 2-4 of 30", "op01", "op00"),
                                           ("pgdn", "rows 5-7 of 30", "op04", "op03")]:

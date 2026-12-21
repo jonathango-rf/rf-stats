@@ -400,49 +400,61 @@ RECORDS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "records"
 
 
 def export_path(name, day):
-    """A day's CSV: records/ beside this script, named for the station and the day."""
-    return os.path.join(RECORDS_DIR, "rf-stats-%s-%s.csv" % (re.sub(r"[^\w.-]+", "_", name), day))
+    """A day's JSON file: records/ beside this script, named for the station and the day."""
+    return os.path.join(RECORDS_DIR, "rf-stats-%s-%s.json" % (re.sub(r"[^\w.-]+", "_", name), day))
 
 
-EXPORT_COLUMNS = ["datetime", "task_type", "operator", "robot_id", "duration_s", "metadata"]
+EXPORT_KEY = ("datetime", "task_type", "operator", "robot_id")
 
 
-def export_csv(dirs, target_date, name):
-    """Add the sessions to the CSVs in records/, one file per day they were recorded on,
-    and return (added, already there). A file is only ever appended to: a session
-    already in it is skipped, and one no longer on disk keeps its row.
+def export_json(dirs, target_date, name):
+    """Add the sessions to the JSON files in records/, one file per day they were recorded
+    on, and return (added, already there). A file only ever gains sessions: one already
+    in it is skipped, and one no longer on disk stays.
 
-    A row is one session: when it was recorded, its task_type, operator_name, robot_id
-    and duration in seconds, then the whole session_meta.json as JSON."""
+    A file is a list with one object per session: when it was recorded, its task_type,
+    operator_name, robot_id and duration in seconds, then the whole session_meta.json."""
     by_day = defaultdict(list)
     for *_, duration, score, mtime, data in iter_sessions(dirs, target_date):
         moment = datetime.fromtimestamp(mtime)  # the day the date filter files it under
-        by_day[moment.date()].append(
-            [f"{moment:%Y-%m-%d %H:%M:%S}"]
-            + [meta_value(data, f) or "" for f in ("task_type", "operator_name", "robot_id")]
-            + ["" if duration is None else f"{duration:.2f}", json.dumps(data, ensure_ascii=False)])
+        by_day[moment.date()].append({
+            "datetime": f"{moment:%Y-%m-%d %H:%M:%S}",
+            "task_type": meta_value(data, "task_type") or "",
+            "operator": meta_value(data, "operator_name") or "",
+            "robot_id": meta_value(data, "robot_id") or "",
+            "duration_s": None if duration is None else round(duration, 2),
+            "metadata": data})
     os.makedirs(RECORDS_DIR, exist_ok=True)
+
+    # shortcut: a session is known by when, task, who and robot, so two alike within
+    # one second count as one; add a session id if they can.
+    def key(row):
+        return tuple(row[k] for k in EXPORT_KEY)
+
     added = already = 0
     for day, rows in by_day.items():
         path = export_path(name, day)
-        # shortcut: a session is known by its first four columns (when, task, who, robot),
-        # so two alike within one second count as one; add a session id column if they can.
         try:
-            with open(path, newline="") as f:
-                seen = {tuple(row[:4]) for row in csv.reader(f)}
+            with open(path) as f:
+                kept = json.load(f)
         except FileNotFoundError:
-            seen = set()
-        with open(path, "a", newline="") as f:
-            out = csv.writer(f)
-            if not seen:
-                out.writerow(EXPORT_COLUMNS)
-            for row in sorted(rows):
-                if tuple(row[:4]) in seen:
-                    already += 1
-                else:
-                    seen.add(tuple(row[:4]))
-                    out.writerow(row)
-                    added += 1
+            kept = []
+        seen = {key(row) for row in kept}
+        new = 0
+        for row in sorted(rows, key=key):
+            if key(row) in seen:
+                already += 1
+            else:
+                seen.add(key(row))
+                kept.append(row)
+                new += 1
+        if new:
+            # Written beside the file and swapped in, so a crash mid-write cannot
+            # leave a day's records cut short.
+            with open(path + ".tmp", "w") as f:
+                json.dump(kept, f, ensure_ascii=False, indent=2)
+            os.replace(path + ".tmp", path)
+        added += new
     return added, already
 
 
@@ -1838,9 +1850,9 @@ def tui_results(stdscr, settings):
     Press s for the settings page: time, data, fields to group by (in the order
     ticked), the row order, the Score and Last columns, and the station name.
     Press c for the Shift Report code covering the same filters, as a QR code.
-    Press w to add every session behind the report to records/, a CSV per day."""
+    Every scan adds the sessions behind the report to records/, a JSON file per day;
+    w scans, and so saves, at once."""
     top = left = 0
-    saved = ""  # how the last save went, kept under the report
     quiet = False  # an auto refresh, which scans without touching the screen
     blank = True   # nothing of the report is up to leave on screen while scanning
     while True:
@@ -1857,6 +1869,13 @@ def tui_results(stdscr, settings):
         dirs = dirs_for(settings["scope"])
         stats, skipped = scan_quietly(gather_stats, dirs, date_for(*when), 0, settings["fields"])
         checked = datetime.now()
+        try:
+            (added, already), _ = scan_quietly(export_json, dirs, date_for(*when),
+                                               settings["name"])
+            saved = (f"Saved {added} new session(s) to {RECORDS_DIR} "
+                     f"({already} already there)")
+        except (OSError, ValueError, TypeError, KeyError) as e:  # ...or a file that is not ours
+            saved = f"Could not save: {e!r}"
 
         def report():
             lines = format_report(stats, describe_filter(*when), 0, settings["fields"],
@@ -1872,8 +1891,7 @@ def tui_results(stdscr, settings):
                           f"sorted by {settings['sort']}"]
             if skipped:
                 lines.append(f"Skipped {skipped} session(s) with an unreadable session_meta.json")
-            if saved:
-                lines.append(saved)
+            lines.append(saved)
             return lines
 
         lines = report()
@@ -1891,8 +1909,8 @@ def tui_results(stdscr, settings):
                 quiet = True
                 break  # refresh on its own
             ch = key_char(key)
-            if key in (curses.KEY_ENTER, 10, 13):
-                break  # refresh
+            if key in (curses.KEY_ENTER, 10, 13) or ch == "w":
+                break  # refresh, which saves
             if ch == "s":
                 tui_settings(stdscr, settings)
                 blank = True
@@ -1905,17 +1923,6 @@ def tui_results(stdscr, settings):
                 settings["sort"] = next_sort(settings["sort"])
                 save_settings(settings)
                 lines, top = report(), 0
-            elif ch == "w":
-                _addstr(stdscr, 1, 2, "Saving...", curses.A_DIM)
-                stdscr.refresh()
-                try:
-                    (added, already), _ = scan_quietly(export_csv, dirs, date_for(*when),
-                                                       settings["name"])
-                    saved = (f"Saved {added} new session(s) to {RECORDS_DIR} "
-                             f"({already} already there)")
-                except OSError as e:
-                    saved = f"Could not save: {e}"
-                lines = report()
             elif key == curses.KEY_UP or ch == "k":
                 top -= 1
             elif key == curses.KEY_DOWN or ch == "j":
