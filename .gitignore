@@ -9,8 +9,7 @@ __pycache__/
 .claude/settings.local.json
 records/
 
-# The collector's station list, what it pulled and what it built.
+# The collector's station list, what it pulls and builds, and its log.
 stations.txt
-collected/
-consolidated/
+collect/
 collect.log

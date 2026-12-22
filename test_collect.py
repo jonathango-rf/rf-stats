@@ -38,22 +38,24 @@ class CollectTests(unittest.TestCase):
         self.write("in/ur2/rf-stats-UR2-2026-12-21.json", json.dumps([b]))
         self.write("in/ur2/rf-stats-UR2-2026-12-22.json", json.dumps([c]))
         self.write("in/ur2/notes.json", "[]")
-        out = os.path.join(self.tmp, "out")
+        out, summary = os.path.join(self.tmp, "out"), os.path.join(self.tmp, "summary")
+        dirs = os.path.join(self.tmp, "in"), out, summary
 
         def day(d):
             with open(os.path.join(out, "rf-stats-all-%s.json" % d)) as f:
                 return json.load(f)
 
-        self.assertEqual(collect.merge(os.path.join(self.tmp, "in"), out), (2, []))
+        self.assertEqual(collect.merge(*dirs), (2, []))
         self.assertEqual(day("2026-12-21"), [{"station": "UR2", **b}, {"station": "UR-1", **a}])
         self.assertEqual(list(day("2026-12-22")[0])[0], "station")
-        self.assertEqual(sorted(os.listdir(out)), ["rf-stats-%s-2026-12-%s.json" % (kind, d)
-                                                   for kind in ("all", "summary") for d in (21, 22)])
-        with open(os.path.join(out, "rf-stats-summary-2026-12-21.json")) as f:
+        self.assertEqual(sorted(os.listdir(out)), ["rf-stats-all-2026-12-21.json", "rf-stats-all-2026-12-22.json"])
+        self.assertEqual(sorted(os.listdir(summary)),
+                         ["rf-stats-summary-2026-12-21.json", "rf-stats-summary-2026-12-22.json"])
+        with open(os.path.join(summary, "rf-stats-summary-2026-12-21.json")) as f:
             self.assertEqual([(r["operator"], r["total_sessions"]) for r in json.load(f)], [("Ann", 1), ("Bob", 1)])
 
         bad = self.write("in/ur1/rf-stats-UR-1-2026-12-22.json", "{cut short")
-        days, problems = collect.merge(os.path.join(self.tmp, "in"), out)
+        days, problems = collect.merge(*dirs)
         self.assertEqual((days, len(problems)), (1, 1))
         self.assertIn(bad, problems[0])
         self.assertEqual(day("2026-12-22"), [{"station": "UR2", **c}])

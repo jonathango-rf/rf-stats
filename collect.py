@@ -6,11 +6,12 @@ by its ssh target (blank lines and # comments are skipped). stats.py is looked f
 ~/Workspace/operator-scripts/rf-stats there; `ssh-target:/another/folder` names another.
 
 Each run, for every station: `stats.py --export` over ssh, so records/ is fresh even with
-the board closed, then rsync of records/ into collected/<ssh-target>/. Then each day found
-there is rebuilt as consolidated/rf-stats-all-<day>.json: every station's sessions in the
-order they were recorded, each with a "station" key in front of what stats.py saved.
-Beside it goes consolidated/rf-stats-summary-<day>.json: a row per operator, task and
-good/bad status, with how many sessions that is and their average time.
+the board closed, then rsync of its records/ into collect/collected/<ssh-target>/ here.
+Then each day found there is rebuilt as collect/consolidated/rf-stats-all-<day>.json:
+every station's sessions in the order they were recorded, each with a "station" key in
+front of what stats.py saved. And as collect/summary/rf-stats-summary-<day>.json: a row
+per operator, task and good/bad status, with how many sessions that is and their average
+time.
 
 A station that fails is reported and the rest still merge; the exit status is then 1.
 """
@@ -27,8 +28,9 @@ from stats import EXPORT_KEY
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIONS_FILE = os.path.join(HERE, "stations.txt")
-COLLECTED_DIR = os.path.join(HERE, "collected")
-OUT_DIR = os.path.join(HERE, "consolidated")
+COLLECTED_DIR = os.path.join(HERE, "collect", "collected")
+OUT_DIR = os.path.join(HERE, "collect", "consolidated")
+SUMMARY_DIR = os.path.join(HERE, "collect", "summary")
 
 # BatchMode: cron cannot answer a password prompt, so fail instead of hanging on one.
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
@@ -89,7 +91,7 @@ def summarize(rows):
     return summary
 
 
-def merge(collected, out_dir):
+def merge(collected, out_dir, summary_dir):
     """Rebuild a file per day from every station file under collected/, plus its summary,
     and return (days written, problems). A day with a file that cannot be read keeps the
     files it had, rather than lose that station's sessions from them."""
@@ -99,6 +101,7 @@ def merge(collected, out_dir):
         if name:
             by_day[name.group(2)].append((name.group(1), path))
     os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(summary_dir, exist_ok=True)
     problems = []
     # shortcut: every day is rebuilt on every run; skip days whose files are unchanged
     # if a run ever gets slow.
@@ -116,8 +119,9 @@ def merge(collected, out_dir):
             problems.append("%s: %r" % (path, e))
             continue
         sessions = sorted(rows.values(), key=lambda r: (r["datetime"], r["station"]))
-        for kind, content in (("all", sessions), ("summary", summarize(sessions))):
-            out = os.path.join(out_dir, "rf-stats-%s-%s.json" % (kind, day))
+        for folder, kind, content in ((out_dir, "all", sessions),
+                                      (summary_dir, "summary", summarize(sessions))):
+            out = os.path.join(folder, "rf-stats-%s-%s.json" % (kind, day))
             with open(out + ".tmp", "w") as f:
                 json.dump(content, f, ensure_ascii=False, indent=2)
             os.replace(out + ".tmp", out)
@@ -131,10 +135,10 @@ def main():
             pull(target, folder, os.path.join(COLLECTED_DIR, re.sub(r"[^\w.-]+", "_", target)))
         except (subprocess.SubprocessError, OSError) as e:
             problems.append("%s: %s" % (target, e))
-    days, unreadable = merge(COLLECTED_DIR, OUT_DIR)
+    days, unreadable = merge(COLLECTED_DIR, OUT_DIR, SUMMARY_DIR)
     for problem in problems + unreadable:
         print("FAILED", problem, file=sys.stderr)
-    print("Merged %d day(s) into %s" % (days, OUT_DIR))
+    print("Merged %d day(s) into %s and %s" % (days, OUT_DIR, SUMMARY_DIR))
     sys.exit(1 if problems or unreadable else 0)
 
 

@@ -50,10 +50,10 @@ by hand. A row saved before `session` existed is matched on its `datetime`,
 ## Collecting every station
 
 `collect.py` runs on one central machine and merges every station's `records/`
-into one file per day, `consolidated/rf-stats-all-<day>.json`: the same objects,
+into one file per day, `collect/consolidated/rf-stats-all-<day>.json`: the same objects,
 each with a `station` key in front, in the order they were recorded.
 
-Beside each goes `consolidated/rf-stats-summary-<day>.json`, rebuilt from it on
+Each also gets `collect/summary/rf-stats-summary-<day>.json`, rebuilt from it on
 every run: a list with one object per operator, task and status, across stations.
 
 | Key | From |
@@ -81,7 +81,7 @@ Then run it nightly from cron (`crontab -e`):
 Each run, per station, it runs `python3 stats.py --export` over ssh (what a
 refresh of the board saves, for the last 7 days of the station's saved Location
 and of `~/Workspace/roboforce-core-apps`, so the board need not be open), then rsyncs `records/` into
-`collected/<ssh target>/`. A station that is down is logged as `FAILED`, the rest
+`collect/collected/<ssh target>/`. A station that is down is logged as `FAILED`, the rest
 still merge, and it catches up on a later night. Needs key-based ssh from the
 central machine's cron user to each station, `rsync` on both ends, and the ssh
 user to be the one whose `~/.rf-station` names the station.
