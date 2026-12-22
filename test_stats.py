@@ -292,7 +292,7 @@ class ScanTests(Base):
             ["pick", "Jonathan", "", 1.0],
             ["", "jonathan", "", 2.0],
             ["place", "Bob", "", 3.0]])
-        self.assertEqual(list(rows(1)[0]), list(stats.EXPORT_KEY) + ["duration_s", "metadata"])
+        self.assertEqual(list(rows(1)[0]), ["session"] + list(stats.EXPORT_KEY) + ["duration_s", "metadata"])
         self.assertEqual(brief(rows(1)[0]), ["", "Zed", "UR3", 1.0])
         self.assertEqual(rows(1)[0]["metadata"], zed)
 
@@ -306,6 +306,42 @@ class ScanTests(Base):
         self.assertEqual([r["operator"] for r in rows()], ["Jonathan", "jonathan", "Bob", "New"])
         self.assertEqual(rows(1), before[1])
         self.assertEqual([n for n in os.listdir(self.path("records")) if n.endswith(".tmp")], [])
+
+    def test_export_json_knows_a_session_by_its_folder(self):
+        dirs = self.fixture()
+        self.assertEqual(stats.export_json(dirs, None, "st"), (3, 0))
+        path = stats.export_path("st", date.today())
+        with open(path) as f:
+            saved = json.load(f)
+        self.assertEqual([r["session"] for r in saved], ["a", "b", "c"])
+
+        # The same folder copied to a second location, stamped later: still one session,
+        # and the original's row whichever location is read first.
+        self.session("e/a", {"operator_name": "Copy"}, head=30)
+        both = [self.path("e")] + dirs
+        self.assertEqual(stats.export_json(both, None, "st"), (0, 3))
+        self.assertEqual(stats.export_json(both, None, "fresh"), (3, 0))
+        with open(stats.export_path("fresh", date.today())) as f:
+            self.assertEqual([r["operator"] for r in json.load(f)], ["Jonathan", "jonathan", "Bob"])
+
+        # Rows saved before rows carried their folder still count as saved.
+        with open(path, "w") as f:
+            json.dump([{k: v for k, v in r.items() if k != "session"} for r in saved], f)
+        self.assertEqual(stats.export_json(dirs, None, "st"), (0, 3))
+
+    def test_export_main_saves_the_last_week_of_the_saved_location_and_the_local_copy(self):
+        self.fixture()
+        self.session("local/captures/l", {"operator_name": "Local"}, head=30)
+        self.session("d/old", {"operator_name": "Old"}, head=30, days=stats.EXPORT_DAYS)
+        with open(stats.SETTINGS_FILE, "w") as f:
+            json.dump({"scope": self.path("d")}, f)
+        self.write("station", "UR 1")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            stats.export_main()
+        self.assertIn("Saved 4 new session(s)", out.getvalue())
+        self.assertEqual(os.listdir(self.path("records")),
+                         ["rf-stats-UR_1-%s.json" % date.today()])
 
     def test_grouping_levels_and_fields(self):
         dirs = self.fixture()

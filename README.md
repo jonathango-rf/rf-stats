@@ -36,13 +36,45 @@ is a list with one object per session:
 
 | Key | From |
 |---|---|
+| `session` | the session's folder under the Location it was found in |
 | `datetime` | when `session_meta.json` was written |
 | `task_type`, `operator`, `robot_id` | `task_type`, `operator_name`, `robot_id` |
 | `duration_s` | the session's duration in seconds, or `null` |
 | `metadata` | the whole `session_meta.json` |
 
-A session counts as already saved when its first four keys match one in the file,
-so keep those as they are if you edit a file by hand.
+A session counts as already saved when its `session` matches one in the file, so
+one sitting in two folders is saved once; keep that key as it is if you edit a file
+by hand. A row saved before `session` existed is matched on its `datetime`,
+`task_type`, `operator` and `robot_id` instead.
+
+## Collecting every station
+
+`collect.py` runs on one central machine and merges every station's `records/`
+into one file per day, `consolidated/rf-stats-all-<day>.json`: the same objects,
+each with a `station` key in front, in the order they were recorded.
+
+List the stations in `stations.txt` beside it (git ignores it), one ssh target per
+line. `stats.py` is expected in `~/Workspace/operator-scripts/rf-stats` on each;
+a station that keeps it elsewhere is written `rf@ur3:/another/folder`.
+
+```
+rf@ur1
+rf@ur2
+```
+
+Then run it nightly from cron (`crontab -e`):
+
+```
+30 23 * * * cd /path/to/rf-stats && python3 collect.py >> collect.log 2>&1
+```
+
+Each run, per station, it runs `python3 stats.py --export` over ssh (what a
+refresh of the board saves, for the last 7 days of the station's saved Location
+and of `~/Workspace/roboforce-core-apps`, so the board need not be open), then rsyncs `records/` into
+`collected/<ssh target>/`. A station that is down is logged as `FAILED`, the rest
+still merge, and it catches up on a later night. Needs key-based ssh from the
+central machine's cron user to each station, `rsync` on both ends, and the ssh
+user to be the one whose `~/.rf-station` names the station.
 
 ## Handing numbers to the Shift Report
 

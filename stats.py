@@ -363,8 +363,9 @@ def scan_meta_fields(dirs, target_date):
 
 
 def iter_sessions(dirs, target_date, durations=True):
-    """Yield (operator, task_type_or_None, event_label_or_None, duration, score_or_None, mtime,
-    meta) for every matching session. score is None unless the session has a session_score.json;
+    """Yield (session, operator, task_type_or_None, event_label_or_None, duration, score_or_None,
+    mtime, meta) for every matching session. session is its folder under the dir it was found
+    in, the same wherever a session is moved or copied. score is None unless the session has a session_score.json;
     mtime is session_meta.json's, the same stamp the date filter goes by; meta is the parsed
     session_meta.json. durations=False leaves duration as None, for a caller that only
     reads the metadata."""
@@ -391,7 +392,8 @@ def iter_sessions(dirs, target_date, durations=True):
                     print(f"Skipping {path}: {e}")
                     continue
 
-                yield (data.get("operator_name", "UNKNOWN"), data.get("task_type") or None,
+                yield (os.path.relpath(session_dir, d),
+                       data.get("operator_name", "UNKNOWN"), data.get("task_type") or None,
                        event_label(data), duration_of(session_dir) if durations else None,
                        session_score(session_dir), mtime, data)
 
@@ -412,12 +414,20 @@ def export_json(dirs, target_date, name):
     on, and return (added, already there). A file only ever gains sessions: one already
     in it is skipped, and one no longer on disk stays.
 
-    A file is a list with one object per session: when it was recorded, its task_type,
-    operator_name, robot_id and duration in seconds, then the whole session_meta.json."""
+    A file is a list with one object per session: its folder, when it was recorded, its
+    task_type, operator_name, robot_id and duration in seconds, then the whole
+    session_meta.json. A session is known by its folder, so one sitting in two of the
+    dirs is saved once."""
+    found = {}
+    for session, *_, duration, _, mtime, data in iter_sessions(dirs, target_date):
+        # Of a session found twice, the earlier is the original and the later a copy.
+        if session not in found or mtime < found[session][0]:
+            found[session] = mtime, duration, data
     by_day = defaultdict(list)
-    for *_, duration, score, mtime, data in iter_sessions(dirs, target_date):
+    for session, (mtime, duration, data) in found.items():
         moment = datetime.fromtimestamp(mtime)  # the day the date filter files it under
         by_day[moment.date()].append({
+            "session": session,
             "datetime": f"{moment:%Y-%m-%d %H:%M:%S}",
             "task_type": meta_value(data, "task_type") or "",
             "operator": meta_value(data, "operator_name") or "",
@@ -426,8 +436,9 @@ def export_json(dirs, target_date, name):
             "metadata": data})
     os.makedirs(RECORDS_DIR, exist_ok=True)
 
-    # shortcut: a session is known by when, task, who and robot, so two alike within
-    # one second count as one; add a session id if they can.
+    # shortcut: a copy stamped on a later day than its original is saved again once the
+    # original has left the disk; check the other days' files if copies lose their stamps.
+    # A row saved before rows carried their folder is known by when, task, who and robot.
     def key(row):
         return tuple(row[k] for k in EXPORT_KEY)
 
@@ -439,13 +450,14 @@ def export_json(dirs, target_date, name):
                 kept = json.load(f)
         except FileNotFoundError:
             kept = []
-        seen = {key(row) for row in kept}
+        seen = {row["session"] for row in kept if row.get("session")}
+        old = {key(row) for row in kept if not row.get("session")}
         new = 0
         for row in sorted(rows, key=key):
-            if key(row) in seen:
+            if row["session"] in seen or key(row) in old:
                 already += 1
             else:
-                seen.add(key(row))
+                seen.add(row["session"])
                 kept.append(row)
                 new += 1
         if new:
@@ -478,7 +490,7 @@ def gather_stats(dirs, target_date, level=0, fields=None):
     stats = defaultdict(lambda: {"total": 0, "durations": [], "scores": [], "label": None,
                                  "last": None, "last_duration": None})
 
-    for operator, task_type, event, duration, score, mtime, data in iter_sessions(dirs, target_date):
+    for _, operator, task_type, event, duration, score, mtime, data in iter_sessions(dirs, target_date):
         if fields:
             label = tuple(meta_value(data, f) or "-" for f in fields)
         else:
@@ -1956,8 +1968,25 @@ def tui_main():
         print("Cancelled.")
 
 
+EXPORT_DAYS = 7  # a station that was off or unreachable for a long weekend still catches up
+
+
+def export_main():
+    """`stats.py --export`: what a refresh of the board saves to records/, without the
+    board, for cron or ssh. Covers the last EXPORT_DAYS days of the saved Location, and
+    of the dev-machine copy at LOCAL_CORE_APPS whatever the Location."""
+    settings = load_settings()
+    dirs = dirs_for(settings["scope"])
+    dirs = dirs + [d for d in all_dirs(LOCAL_CORE_APPS) if d not in dirs]
+    added, already = export_json(dirs, date_for(0, EXPORT_DAYS), settings["name"])
+    print(f"Saved {added} new session(s) to {RECORDS_DIR} ({already} already there)")
+
+
 if __name__ == "__main__":
-    # The board is all there is: nothing here prints a report for a pipe or a script.
-    if len(sys.argv) > 1 or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        sys.exit("stats.py is interactive and takes no options: run `python3 stats.py` in a terminal.")
-    tui_main()
+    if sys.argv[1:] == ["--export"]:
+        export_main()
+    elif len(sys.argv) > 1 or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("stats.py is interactive: run `python3 stats.py` in a terminal, "
+                 "or `python3 stats.py --export` to only save records/.")
+    else:
+        tui_main()
