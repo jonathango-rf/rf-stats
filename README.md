@@ -53,6 +53,16 @@ by hand. A row saved before `session` existed is matched on its `datetime`,
 into one file per day, `consolidated/rf-stats-all-<day>.json`: the same objects,
 each with a `station` key in front, in the order they were recorded.
 
+Beside each goes `consolidated/rf-stats-summary-<day>.json`, rebuilt from it on
+every run: a list with one object per operator, task and status, across stations.
+
+| Key | From |
+|---|---|
+| `operator`, `task` | `operator`, `task_type`, grouped without regard to case |
+| `status` | `good` or `bad` for a `session_meta.json` `status` of `save_good` or `save_bad`; any other status as it is, `unknown` when absent |
+| `total_sessions` | how many sessions that is |
+| `avg_time_s` | their average `duration_s`, over those that have one, or `null` |
+
 List the stations in `stations.txt` beside it (git ignores it), one ssh target per
 line. `stats.py` is expected in `~/Workspace/operator-scripts/rf-stats` on each;
 a station that keeps it elsewhere is written `rf@ur3:/another/folder`.

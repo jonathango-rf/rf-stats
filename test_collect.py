@@ -47,13 +47,31 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(collect.merge(os.path.join(self.tmp, "in"), out), (2, []))
         self.assertEqual(day("2026-12-21"), [{"station": "UR2", **b}, {"station": "UR-1", **a}])
         self.assertEqual(list(day("2026-12-22")[0])[0], "station")
-        self.assertEqual(sorted(os.listdir(out)), ["rf-stats-all-2026-12-21.json", "rf-stats-all-2026-12-22.json"])
+        self.assertEqual(sorted(os.listdir(out)), ["rf-stats-%s-2026-12-%s.json" % (kind, d)
+                                                   for kind in ("all", "summary") for d in (21, 22)])
+        with open(os.path.join(out, "rf-stats-summary-2026-12-21.json")) as f:
+            self.assertEqual([(r["operator"], r["total_sessions"]) for r in json.load(f)], [("Ann", 1), ("Bob", 1)])
 
         bad = self.write("in/ur1/rf-stats-UR-1-2026-12-22.json", "{cut short")
         days, problems = collect.merge(os.path.join(self.tmp, "in"), out)
         self.assertEqual((days, len(problems)), (1, 1))
         self.assertIn(bad, problems[0])
         self.assertEqual(day("2026-12-22"), [{"station": "UR2", **c}])
+
+    def test_summarize_groups_by_operator_task_and_status_and_averages_the_timed_sessions(self):
+        def row(operator, status, duration, task="pick"):
+            return {"operator": operator, "task_type": task, "duration_s": duration,
+                    "metadata": {"status": status} if status else {}}
+
+        rows = [row("Ann", "save_good", 10.0), row("ann", "save_good", 20.005), row("Ann", "save_good", None),
+                row("Ann", "save_bad", 4.0), row("Ann", "save_good", 6.0, task="place"),
+                row("Bob", None, None), {"operator": "Bob", "task_type": "pick", "duration_s": 2.0}]
+        self.assertEqual(collect.summarize(rows), [
+            {"operator": "Ann", "task": "pick", "status": "bad", "total_sessions": 1, "avg_time_s": 4.0},
+            {"operator": "Ann", "task": "pick", "status": "good", "total_sessions": 3, "avg_time_s": 15.0},
+            {"operator": "Ann", "task": "place", "status": "good", "total_sessions": 1, "avg_time_s": 6.0},
+            {"operator": "Bob", "task": "pick", "status": "unknown", "total_sessions": 2, "avg_time_s": 2.0}])
+        self.assertEqual(collect.summarize([]), [])
 
 
 if __name__ == "__main__":

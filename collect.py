@@ -9,6 +9,8 @@ Each run, for every station: `stats.py --export` over ssh, so records/ is fresh 
 the board closed, then rsync of records/ into collected/<ssh-target>/. Then each day found
 there is rebuilt as consolidated/rf-stats-all-<day>.json: every station's sessions in the
 order they were recorded, each with a "station" key in front of what stats.py saved.
+Beside it goes consolidated/rf-stats-summary-<day>.json: a row per operator, task and
+good/bad status, with how many sessions that is and their average time.
 
 A station that fails is reported and the rest still merge; the exit status is then 1.
 """
@@ -65,10 +67,32 @@ def pull(target, folder, dest):
     export.check_returncode()
 
 
+def summarize(rows):
+    """A row per operator, task and status over a day's sessions: how many there are and
+    their average time in seconds (None when none has a duration). status is good or bad
+    for a session_meta.json status of save_good or save_bad, else that status as it is."""
+    groups = {}
+    for row in rows:
+        meta = row.get("metadata")
+        status = meta.get("status") if isinstance(meta, dict) else None
+        label = (str(row.get("operator") or ""), str(row.get("task_type") or ""),
+                 {"save_good": "good", "save_bad": "bad"}.get(status, str(status or "unknown")))
+        # Grouped without regard to case and named as first seen, as the board does.
+        group = groups.setdefault(tuple(part.lower() for part in label), (label, []))
+        group[1].append(row.get("duration_s"))
+    summary = []
+    for _, ((operator, task, status), durations) in sorted(groups.items()):
+        timed = [d for d in durations if d is not None]
+        summary.append({"operator": operator, "task": task, "status": status,
+                        "total_sessions": len(durations),
+                        "avg_time_s": round(sum(timed) / len(timed), 2) if timed else None})
+    return summary
+
+
 def merge(collected, out_dir):
-    """Rebuild a file per day from every station file under collected/, and return
-    (days written, problems). A day with a file that cannot be read keeps the file it
-    had, rather than lose that station's sessions from it."""
+    """Rebuild a file per day from every station file under collected/, plus its summary,
+    and return (days written, problems). A day with a file that cannot be read keeps the
+    files it had, rather than lose that station's sessions from them."""
     by_day = defaultdict(list)
     for path in sorted(glob.glob(os.path.join(collected, "*", "rf-stats-*.json"))):
         name = RECORD_NAME.fullmatch(os.path.basename(path))
@@ -91,11 +115,12 @@ def merge(collected, out_dir):
         except (OSError, ValueError, TypeError, KeyError) as e:
             problems.append("%s: %r" % (path, e))
             continue
-        out = os.path.join(out_dir, "rf-stats-all-%s.json" % day)
-        with open(out + ".tmp", "w") as f:
-            json.dump(sorted(rows.values(), key=lambda r: (r["datetime"], r["station"])),
-                      f, ensure_ascii=False, indent=2)
-        os.replace(out + ".tmp", out)
+        sessions = sorted(rows.values(), key=lambda r: (r["datetime"], r["station"]))
+        for kind, content in (("all", sessions), ("summary", summarize(sessions))):
+            out = os.path.join(out_dir, "rf-stats-%s-%s.json" % (kind, day))
+            with open(out + ".tmp", "w") as f:
+                json.dump(content, f, ensure_ascii=False, indent=2)
+            os.replace(out + ".tmp", out)
     return len(by_day) - len(problems), problems
 
 
