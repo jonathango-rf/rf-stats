@@ -87,6 +87,24 @@ still merge, and it catches up on a later night. Needs key-based ssh from the
 central machine's cron user to each station, `rsync` on both ends, and the ssh
 user to be the one whose `~/.rf-station` names the station.
 
+### Adding a station
+
+`setup-station.sh` puts all of that in place on a new station PC. Run it there, as
+the user the collector will ssh in as, with the station's Shift Report name:
+
+```
+wget -qO- https://raw.githubusercontent.com/jonathango-rf/rf-stats/main/setup-station.sh | bash -s -- UR8
+```
+
+It installs what is missing (sshd, `rsync`, `git`, `python3`), starts sshd, lets
+the collector's key log in, clones this repo where `collect.py` expects it, saves
+the name, and runs the export once. It ends by printing the two commands to run on
+the collector: one to trust the station's host key, one to add it to
+`stations.txt`. It skips whatever is already done, so it is safe to run again.
+
+The collector's public key is written into the script as `COLLECTOR_KEY`; change
+it there if the collector moves to another machine or user.
+
 ## Handing numbers to the Shift Report
 
 Press `c` for the day as one pasteable code, so numbers never have to be retyped
