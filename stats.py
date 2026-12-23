@@ -22,6 +22,8 @@ FPS = 30
 
 CORE_APPS = "/opt/roboforce-core-apps"
 LOCAL_CORE_APPS = os.path.expanduser("~/Workspace/roboforce-core-apps")
+# Where a UMI laptop's pull_takes.sh copies the Pi's takes: a folder a take, straight in it.
+UMI_CAPTURE = os.path.expanduser("~/capture")
 
 MCAP_MAGIC = b"\x89MCAP0\r\n"
 MCAP_OP_FOOTER = 0x02
@@ -415,9 +417,12 @@ def export_json(dirs, target_date, name):
     in it is skipped, and one no longer on disk stays.
 
     A file is a list with one object per session: its folder, when it was recorded, its
-    task_type, operator_name, robot_id and duration in seconds, then the whole
+    task_type, operator, robot_id and duration in seconds, then the whole
     session_meta.json. A session is known by its folder, so one sitting in two of the
-    dirs is saved once."""
+    dirs is saved once.
+
+    The operator is layout.operator where a session has one, as a UMI take does: the
+    name typed for that take, where its operator_name is whoever set the rig up."""
     found = {}
     for session, *_, duration, _, mtime, data in iter_sessions(dirs, target_date):
         # Of a session found twice, the earlier is the original and the later a copy.
@@ -430,7 +435,7 @@ def export_json(dirs, target_date, name):
             "session": session,
             "datetime": f"{moment:%Y-%m-%d %H:%M:%S}",
             "task_type": meta_value(data, "task_type") or "",
-            "operator": meta_value(data, "operator_name") or "",
+            "operator": meta_value(data, "layout.operator") or meta_value(data, "operator_name") or "",
             "robot_id": meta_value(data, "robot_id") or "",
             "duration_s": None if duration is None else round(duration, 2),
             "metadata": data})
@@ -1973,11 +1978,12 @@ EXPORT_DAYS = 7  # a station that was off or unreachable for a long weekend stil
 
 def export_main():
     """`stats.py --export`: what a refresh of the board saves to records/, without the
-    board, for cron or ssh. Covers the last EXPORT_DAYS days of the saved Location, and
-    of the dev-machine copy at LOCAL_CORE_APPS whatever the Location."""
+    board, for cron or ssh. Covers the last EXPORT_DAYS days of the saved Location, and,
+    whatever the Location, of the dev-machine copy at LOCAL_CORE_APPS and of a UMI
+    laptop's takes at UMI_CAPTURE."""
     settings = load_settings()
     dirs = dirs_for(settings["scope"])
-    dirs = dirs + [d for d in all_dirs(LOCAL_CORE_APPS) if d not in dirs]
+    dirs = dirs + [d for d in all_dirs(LOCAL_CORE_APPS) + [UMI_CAPTURE] if d not in dirs]
     added, already = export_json(dirs, date_for(0, EXPORT_DAYS), settings["name"])
     print(f"Saved {added} new session(s) to {RECORDS_DIR} ({already} already there)")
 

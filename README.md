@@ -38,7 +38,7 @@ is a list with one object per session:
 |---|---|
 | `session` | the session's folder under the Location it was found in |
 | `datetime` | when `session_meta.json` was written |
-| `task_type`, `operator`, `robot_id` | `task_type`, `operator_name`, `robot_id` |
+| `task_type`, `operator`, `robot_id` | `task_type`, `operator_name`, `robot_id`; `operator` is `layout.operator` where a session has one, as a UMI take does |
 | `duration_s` | the session's duration in seconds, or `null` |
 | `metadata` | the whole `session_meta.json` |
 
@@ -80,8 +80,9 @@ Then run it nightly from cron (`crontab -e`):
 ```
 
 Each run, per station, it runs `python3 stats.py --export` over ssh (what a
-refresh of the board saves, for the last 7 days of the station's saved Location
-and of `~/Workspace/roboforce-core-apps`, so the board need not be open), then rsyncs `records/` into
+refresh of the board saves, for the last 7 days of the station's saved Location,
+of `~/Workspace/roboforce-core-apps` and of a UMI laptop's `~/capture`, so the board
+need not be open), then rsyncs `records/` into
 `collect/collected/<ssh target>/`. A station that is down is logged as `FAILED`, the rest
 still merge, and it catches up on a later night. Needs key-based ssh from the
 central machine's cron user to each station, `rsync` on both ends, and the ssh

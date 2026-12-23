@@ -97,7 +97,8 @@ class Base(unittest.TestCase):
                                       SETTINGS_FILE=os.path.join(self.tmp, "settings.json"),
                                       RECORDS_DIR=os.path.join(self.tmp, "records"),
                                       CORE_APPS=os.path.join(self.tmp, "core"),
-                                      LOCAL_CORE_APPS=os.path.join(self.tmp, "local")),
+                                      LOCAL_CORE_APPS=os.path.join(self.tmp, "local"),
+                                      UMI_CAPTURE=os.path.join(self.tmp, "capture")),
                   mock.patch.dict(os.environ, {"HOME": self.tmp})):
             p.start()
             self.addCleanup(p.stop)
@@ -329,9 +330,12 @@ class ScanTests(Base):
             json.dump([{k: v for k, v in r.items() if k != "session"} for r in saved], f)
         self.assertEqual(stats.export_json(dirs, None, "st"), (0, 3))
 
-    def test_export_main_saves_the_last_week_of_the_saved_location_and_the_local_copy(self):
+    def test_export_main_saves_the_last_week_of_the_saved_location_the_local_copy_and_umi_takes(self):
         self.fixture()
         self.session("local/captures/l", {"operator_name": "Local"}, head=30)
+        # A UMI take: operator_name is the rig's, the take's operator is in its layout.
+        self.session("capture/20261223_153156_284262",
+                     {"operator_name": "rig", "layout": {"operator": "ALEX", "mode": "easy"}}, head=30)
         self.session("d/old", {"operator_name": "Old"}, head=30, days=stats.EXPORT_DAYS)
         with open(stats.SETTINGS_FILE, "w") as f:
             json.dump({"scope": self.path("d")}, f)
@@ -339,9 +343,12 @@ class ScanTests(Base):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             stats.export_main()
-        self.assertIn("Saved 4 new session(s)", out.getvalue())
+        self.assertIn("Saved 5 new session(s)", out.getvalue())
         self.assertEqual(os.listdir(self.path("records")),
                          ["rf-stats-UR_1-%s.json" % date.today()])
+        with open(stats.export_path("UR 1", date.today())) as f:
+            self.assertEqual([r["operator"] for r in json.load(f)],
+                             ["Jonathan", "jonathan", "Bob", "Local", "ALEX"])
 
     def test_grouping_levels_and_fields(self):
         dirs = self.fixture()
