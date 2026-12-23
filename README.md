@@ -54,11 +54,12 @@ into one file per day, `collect/consolidated/rf-stats-all-<day>.json`: the same 
 each with a `station` key in front, in the order they were recorded.
 
 Each also gets `collect/summary/rf-stats-summary-<day>.json`, rebuilt from it on
-every run: a list with one object per operator, task and status, across stations.
+every run: a list with one object per robot, operator, task and status, across stations.
 
 | Key | From |
 |---|---|
-| `operator`, `task` | `operator`, `task_type`, grouped without regard to case |
+| `date` | the day |
+| `robot_id`, `operator`, `task` | `robot_id`, `operator`, `task_type`, grouped without regard to case |
 | `status` | `good` or `bad` for a `session_meta.json` `status` of `save_good` or `save_bad`; any other status as it is, `unknown` when absent |
 | `total_sessions` | how many sessions that is |
 | `avg_time_s` | their average `duration_s`, over those that have one, or `null` |

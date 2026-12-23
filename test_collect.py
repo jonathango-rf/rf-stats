@@ -52,7 +52,8 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(summary)),
                          ["rf-stats-summary-2026-12-21.json", "rf-stats-summary-2026-12-22.json"])
         with open(os.path.join(summary, "rf-stats-summary-2026-12-21.json")) as f:
-            self.assertEqual([(r["operator"], r["total_sessions"]) for r in json.load(f)], [("Ann", 1), ("Bob", 1)])
+            self.assertEqual([(r["date"], r["operator"], r["total_sessions"]) for r in json.load(f)],
+                             [("2026-12-21", "Ann", 1), ("2026-12-21", "Bob", 1)])
 
         bad = self.write("in/ur1/rf-stats-UR-1-2026-12-22.json", "{cut short")
         days, problems = collect.merge(*dirs)
@@ -60,20 +61,23 @@ class CollectTests(unittest.TestCase):
         self.assertIn(bad, problems[0])
         self.assertEqual(day("2026-12-22"), [{"station": "UR2", **c}])
 
-    def test_summarize_groups_by_operator_task_and_status_and_averages_the_timed_sessions(self):
-        def row(operator, status, duration, task="pick"):
-            return {"operator": operator, "task_type": task, "duration_s": duration,
+    def test_summarize_groups_by_robot_operator_task_and_status_and_averages_the_timed_sessions(self):
+        def row(operator, status, duration, task="pick", robot="UR1"):
+            return {"operator": operator, "task_type": task, "duration_s": duration, "robot_id": robot,
                     "metadata": {"status": status} if status else {}}
 
         rows = [row("Ann", "save_good", 10.0), row("ann", "save_good", 20.005), row("Ann", "save_good", None),
                 row("Ann", "save_bad", 4.0), row("Ann", "save_good", 6.0, task="place"),
-                row("Bob", None, None), {"operator": "Bob", "task_type": "pick", "duration_s": 2.0}]
-        self.assertEqual(collect.summarize(rows), [
-            {"operator": "Ann", "task": "pick", "status": "bad", "total_sessions": 1, "avg_time_s": 4.0},
-            {"operator": "Ann", "task": "pick", "status": "good", "total_sessions": 3, "avg_time_s": 15.0},
-            {"operator": "Ann", "task": "place", "status": "good", "total_sessions": 1, "avg_time_s": 6.0},
-            {"operator": "Bob", "task": "pick", "status": "unknown", "total_sessions": 2, "avg_time_s": 2.0}])
-        self.assertEqual(collect.summarize([]), [])
+                row("Ann", "save_good", 8.0, robot="UR2"),
+                row("Bob", None, None, robot=""), {"operator": "Bob", "task_type": "pick", "duration_s": 2.0}]
+        day = {"date": "2026-12-21"}
+        self.assertEqual(collect.summarize(rows, "2026-12-21"), [
+            {**day, "robot_id": "UR1", "operator": "Ann", "task": "pick", "status": "bad", "total_sessions": 1, "avg_time_s": 4.0},
+            {**day, "robot_id": "UR1", "operator": "Ann", "task": "pick", "status": "good", "total_sessions": 3, "avg_time_s": 15.0},
+            {**day, "robot_id": "UR2", "operator": "Ann", "task": "pick", "status": "good", "total_sessions": 1, "avg_time_s": 8.0},
+            {**day, "robot_id": "UR1", "operator": "Ann", "task": "place", "status": "good", "total_sessions": 1, "avg_time_s": 6.0},
+            {**day, "robot_id": "", "operator": "Bob", "task": "pick", "status": "unknown", "total_sessions": 2, "avg_time_s": 2.0}])
+        self.assertEqual(collect.summarize([], "2026-12-21"), [])
 
 
 if __name__ == "__main__":

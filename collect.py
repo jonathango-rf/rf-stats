@@ -10,8 +10,8 @@ the board closed, then rsync of its records/ into collect/collected/<ssh-target>
 Then each day found there is rebuilt as collect/consolidated/rf-stats-all-<day>.json:
 every station's sessions in the order they were recorded, each with a "station" key in
 front of what stats.py saved. And as collect/summary/rf-stats-summary-<day>.json: a row
-per operator, task and good/bad status, with how many sessions that is and their average
-time.
+per robot, operator, task and good/bad status, with the day, how many sessions that is
+and their average time.
 
 A station that fails is reported and the rest still merge; the exit status is then 1.
 """
@@ -69,23 +69,26 @@ def pull(target, folder, dest):
     export.check_returncode()
 
 
-def summarize(rows):
-    """A row per operator, task and status over a day's sessions: how many there are and
-    their average time in seconds (None when none has a duration). status is good or bad
-    for a session_meta.json status of save_good or save_bad, else that status as it is."""
+def summarize(rows, day):
+    """A row per robot, operator, task and status over a day's sessions: the day, how many
+    there are and their average time in seconds (None when none has a duration). status is
+    good or bad for a session_meta.json status of save_good or save_bad, else that status
+    as it is."""
     groups = {}
     for row in rows:
         meta = row.get("metadata")
         status = meta.get("status") if isinstance(meta, dict) else None
         label = (str(row.get("operator") or ""), str(row.get("task_type") or ""),
-                 {"save_good": "good", "save_bad": "bad"}.get(status, str(status or "unknown")))
+                 {"save_good": "good", "save_bad": "bad"}.get(status, str(status or "unknown")),
+                 str(row.get("robot_id") or ""))
         # Grouped without regard to case and named as first seen, as the board does.
         group = groups.setdefault(tuple(part.lower() for part in label), (label, []))
         group[1].append(row.get("duration_s"))
     summary = []
-    for _, ((operator, task, status), durations) in sorted(groups.items()):
+    for _, ((operator, task, status, robot), durations) in sorted(groups.items()):
         timed = [d for d in durations if d is not None]
-        summary.append({"operator": operator, "task": task, "status": status,
+        summary.append({"date": day, "robot_id": robot,
+                        "operator": operator, "task": task, "status": status,
                         "total_sessions": len(durations),
                         "avg_time_s": round(sum(timed) / len(timed), 2) if timed else None})
     return summary
@@ -120,7 +123,7 @@ def merge(collected, out_dir, summary_dir):
             continue
         sessions = sorted(rows.values(), key=lambda r: (r["datetime"], r["station"]))
         for folder, kind, content in ((out_dir, "all", sessions),
-                                      (summary_dir, "summary", summarize(sessions))):
+                                      (summary_dir, "summary", summarize(sessions, day))):
             out = os.path.join(folder, "rf-stats-%s-%s.json" % (kind, day))
             with open(out + ".tmp", "w") as f:
                 json.dump(content, f, ensure_ascii=False, indent=2)
